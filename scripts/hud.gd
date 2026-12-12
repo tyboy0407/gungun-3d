@@ -1,0 +1,456 @@
+class_name Hud
+extends Control
+## 抬頭顯示：準星（隨散佈開合）、命中標記、血量、彈藥、武器列、雷達、擊殺訊息、
+## 受擊方向、狙擊鏡遮罩，以及開始／暫停／結算選單。
+
+const C_MAIN := Color(0.93, 0.9, 0.78)
+const C_DIM := Color(0.93, 0.9, 0.78, 0.45)
+const C_ACCENT := Color(1.0, 0.72, 0.2)
+const C_RED := Color(1.0, 0.25, 0.2)
+const C_CROSS := Color(0.35, 1.0, 0.45, 0.95)
+
+var game: Game
+var player: Player
+var touch_mode := false
+
+var _hp: Label
+var _ammo: Label
+var _reserve: Label
+var _wname: Label
+var _enemies: Label
+var _time: Label
+var _notice: Label
+var _slots: Array[Label] = []
+var _feed: VBoxContainer
+
+var _menu: Control
+var _menu_title: Label
+var _menu_body: Label
+var _menu_buttons: VBoxContainer
+var _rotate: ColorRect
+
+var _hit_t := 0.0
+var _hit_kill := false
+var _hit_head := false
+var _flash := 0.0
+var _dmg: Array[Dictionary] = []
+var _notice_t := 0.0
+var _scope_tex: ImageTexture
+
+
+func _ready() -> void:
+	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+	_hp = _label(46, C_MAIN)
+	_ammo = _label(50, C_MAIN, HORIZONTAL_ALIGNMENT_RIGHT)
+	_reserve = _label(26, C_DIM)
+	_wname = _label(19, C_DIM, HORIZONTAL_ALIGNMENT_RIGHT)
+	_enemies = _label(24, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER)
+	_time = _label(17, C_DIM, HORIZONTAL_ALIGNMENT_CENTER)
+	_notice = _label(20, C_ACCENT, HORIZONTAL_ALIGNMENT_CENTER)
+	for i in 4:
+		_slots.append(_label(19, C_DIM, HORIZONTAL_ALIGNMENT_RIGHT))
+	_feed = VBoxContainer.new()
+	_feed.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_feed.add_theme_constant_override("separation", 2)
+	add_child(_feed)
+
+	_scope_tex = _make_scope_texture()
+	resized.connect(_layout)
+	_layout()
+
+	player.damaged.connect(_on_damaged)
+	player.weapons.hit_confirmed.connect(_on_hit)
+
+
+func _label(font_size: int, color: Color, align := HORIZONTAL_ALIGNMENT_LEFT) -> Label:
+	var l := Label.new()
+	l.add_theme_font_size_override("font_size", font_size)
+	l.add_theme_color_override("font_color", color)
+	l.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.8))
+	l.add_theme_constant_override("outline_size", 5)
+	l.horizontal_alignment = align
+	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(l)
+	return l
+
+
+func set_touch_mode(on: bool) -> void:
+	touch_mode = on
+	_layout()
+
+
+func _layout() -> void:
+	var w := size.x
+	var h := size.y
+	if touch_mode:
+		# 觸控時下方留給搖桿與按鈕，資訊移到上方
+		_hp.position = Vector2(236, 14)
+		_ammo.position = Vector2(w - 430, 8)
+		_reserve.position = Vector2(w - 252, 30)
+		_wname.position = Vector2(w - 480, 66)
+		_feed.position = Vector2(w - 380, 110)
+	else:
+		_hp.position = Vector2(70, h - 82)
+		_ammo.position = Vector2(w - 340, h - 90)
+		_reserve.position = Vector2(w - 162, h - 66)
+		_wname.position = Vector2(w - 390, h - 118)
+		_feed.position = Vector2(w - 380, 18)
+	_hp.size = Vector2(160, 60)
+	_ammo.size = Vector2(170, 64)
+	_reserve.size = Vector2(140, 40)
+	_wname.size = Vector2(360, 28)
+	_feed.size = Vector2(360, 150)
+	_enemies.position = Vector2((w - 320) * 0.5, 10)
+	_enemies.size = Vector2(320, 34)
+	_time.position = Vector2((w - 320) * 0.5, 42)
+	_time.size = Vector2(320, 24)
+	_notice.position = Vector2((w - 600) * 0.5, h * 0.5 + 96)
+	_notice.size = Vector2(600, 30)
+	for i in _slots.size():
+		_slots[i].visible = not touch_mode
+		_slots[i].position = Vector2(w - 210, h * 0.5 - 70 + i * 32)
+		_slots[i].size = Vector2(190, 30)
+
+
+func _process(delta: float) -> void:
+	if player == null:
+		return
+	var ws := player.weapons
+	var d := ws.current_data()
+	_hp.text = str(player.hp)
+	_hp.add_theme_color_override("font_color", C_RED if player.hp <= 30 else C_MAIN)
+	_ammo.text = str(ws.mags[ws.current])
+	_ammo.add_theme_color_override("font_color",
+		C_RED if ws.mags[ws.current] <= d.mag_size / 5 else C_MAIN)
+	_reserve.text = "/ ∞" if ws.reserves[ws.current] < 0 else "/ %d" % ws.reserves[ws.current]
+	_wname.text = d.display_name
+	for i in _slots.size():
+		_slots[i].text = "%s  [%d]" % [ws.data[i].display_name, i + 1]
+		_slots[i].add_theme_color_override("font_color", C_ACCENT if i == ws.current else C_DIM)
+	_enemies.text = "剩餘敵人  %d / %d" % [game.enemies_alive, game.enemies_total]
+	var secs := int(game.elapsed)
+	_time.text = "%02d:%02d" % [secs / 60, secs % 60]
+
+	_hit_t = maxf(_hit_t - delta, 0.0)
+	_flash = maxf(_flash - delta * 1.8, 0.0)
+	for e in _dmg:
+		e["t"] = float(e["t"]) - delta
+	_dmg = _dmg.filter(func(e: Dictionary) -> bool: return float(e["t"]) > 0.0)
+
+	if _notice_t > 0.0:
+		_notice_t -= delta
+		_notice.modulate.a = clampf(_notice_t * 2.0, 0.0, 1.0)
+	elif ws.reload_progress() >= 0.0:
+		_notice.text = "換彈中…"
+		_notice.modulate.a = 1.0
+	elif game.state == Game.GS.PLAYING and not touch_mode \
+			and Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
+		# 瀏覽器按 Esc 會放開滑鼠，提示玩家點一下重新鎖定
+		_notice.text = "點一下畫面以鎖定滑鼠"
+		_notice.modulate.a = 1.0
+	else:
+		_notice.modulate.a = 0.0
+	if _rotate != null:
+		_rotate.visible = size.y > size.x * 1.1
+	queue_redraw()
+
+
+# ---------------------------------------------------------------- 訊息
+
+func notify(text: String, t := 1.6) -> void:
+	_notice.text = text
+	_notice_t = t
+
+
+## 右上角擊殺訊息
+func add_feed(text: String, color := C_MAIN) -> void:
+	var l := Label.new()
+	l.text = text
+	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	l.add_theme_font_size_override("font_size", 18)
+	l.add_theme_color_override("font_color", color)
+	l.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.8))
+	l.add_theme_constant_override("outline_size", 4)
+	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_feed.add_child(l)
+	if _feed.get_child_count() > 5:
+		_feed.get_child(0).queue_free()
+	var tw := l.create_tween()
+	tw.tween_interval(4.0)
+	tw.tween_property(l, "modulate:a", 0.0, 0.6)
+	tw.tween_callback(l.queue_free)
+
+
+func _on_hit(headshot: bool, killed: bool) -> void:
+	_hit_t = 0.22
+	_hit_head = headshot
+	_hit_kill = killed
+
+
+func _on_damaged(from_pos: Vector3) -> void:
+	_flash = 1.0
+	_dmg.append({"pos": from_pos, "t": 1.4})
+
+
+# ---------------------------------------------------------------- 繪製
+
+func _draw() -> void:
+	if player == null:
+		return
+	var w := size.x
+	var h := size.y
+	var c := Vector2(w, h) * 0.5
+	var ws := player.weapons
+	var d := ws.current_data()
+	var playing := game.state == Game.GS.PLAYING
+
+	# 受傷紅暈 / 低血量警示
+	var red := _flash * 0.22
+	if player.hp <= 30 and player.alive:
+		red = maxf(red, 0.07 + 0.04 * sin(Time.get_ticks_msec() * 0.006))
+	if red > 0.0:
+		draw_rect(Rect2(Vector2.ZERO, size), Color(0.7, 0.0, 0.0, red))
+
+	# 狙擊鏡
+	if ws.scoped:
+		var side := h * 1.02
+		var r := Rect2(c - Vector2(side, side) * 0.5, Vector2(side, side))
+		draw_texture_rect(_scope_tex, r, false)
+		if r.position.x > 0.0:
+			draw_rect(Rect2(0, 0, r.position.x + 1.0, h), Color.BLACK)
+			draw_rect(Rect2(r.end.x - 1.0, 0, w - r.end.x + 1.0, h), Color.BLACK)
+		var rad := side * 0.47
+		draw_line(c - Vector2(rad, 0), c + Vector2(rad, 0), Color(0, 0, 0, 0.85), 1.5)
+		draw_line(c - Vector2(0, rad), c + Vector2(0, rad), Color(0, 0, 0, 0.85), 1.5)
+		draw_line(c - Vector2(rad, 0), c - Vector2(rad * 0.25, 0), Color.BLACK, 5.0)
+		draw_line(c + Vector2(rad * 0.25, 0), c + Vector2(rad, 0), Color.BLACK, 5.0)
+		draw_line(c + Vector2(0, rad * 0.25), c + Vector2(0, rad), Color.BLACK, 5.0)
+	elif playing and player.alive and d.scope_fov <= 0.0:
+		# 動態準星：間距 = 目前散佈角度換算成的螢幕像素
+		var gap := tan(deg_to_rad(ws.current_spread())) / tan(deg_to_rad(player.cam.fov * 0.5)) * h * 0.5 + 3.0
+		var length := 9.0
+		for dir in [Vector2.LEFT, Vector2.RIGHT, Vector2.UP, Vector2.DOWN]:
+			var v: Vector2 = dir
+			var a := c + v * gap
+			var b := c + v * (gap + length)
+			draw_line(a - v, b + v, Color(0, 0, 0, 0.7), 4.0)
+			draw_line(a, b, C_CROSS, 2.0)
+		draw_rect(Rect2(c - Vector2(1, 1), Vector2(2, 2)), C_CROSS)
+	elif playing and player.alive:
+		# 狙擊槍未開鏡：只給一個小點
+		draw_circle(c, 2.0, Color(1, 1, 1, 0.5))
+
+	# 命中標記
+	if _hit_t > 0.0:
+		var col := Color(1, 1, 1, _hit_t / 0.22)
+		if _hit_kill:
+			col = Color(1.0, 0.2, 0.15, _hit_t / 0.22)
+		elif _hit_head:
+			col = Color(1.0, 0.8, 0.2, _hit_t / 0.22)
+		var grow := (0.22 - _hit_t) * 20.0
+		for dir in [Vector2(1, 1), Vector2(-1, 1), Vector2(1, -1), Vector2(-1, -1)]:
+			var v2: Vector2 = dir
+			draw_line(c + v2 * (7.0 + grow), c + v2 * (15.0 + grow), col, 2.5 if _hit_kill else 2.0)
+
+	# 受擊方向指示
+	for e in _dmg:
+		var src: Vector3 = e["pos"]
+		var local := Basis(Vector3.UP, player.yaw).inverse() * (src - player.global_position)
+		var ang := atan2(local.x, -local.z) - PI * 0.5
+		var alpha := clampf(float(e["t"]), 0.0, 1.0) * 0.85
+		draw_arc(c, 120.0, ang - 0.32, ang + 0.32, 14, Color(1.0, 0.15, 0.1, alpha), 7.0)
+
+	# 換彈進度條
+	var prog := ws.reload_progress()
+	if prog >= 0.0 and playing:
+		var bw := 150.0
+		var bp := Vector2(c.x - bw * 0.5, c.y + 78.0)
+		draw_rect(Rect2(bp, Vector2(bw, 6)), Color(0, 0, 0, 0.55))
+		draw_rect(Rect2(bp, Vector2(bw * prog, 6)), C_ACCENT)
+
+	# 血量十字
+	var hp_col := C_RED if player.hp <= 30 else C_MAIN
+	var hp_pos := _hp.position + Vector2(-34, 22)
+	draw_rect(Rect2(hp_pos + Vector2(8, 0), Vector2(8, 24)), hp_col)
+	draw_rect(Rect2(hp_pos + Vector2(0, 8), Vector2(24, 8)), hp_col)
+
+	_draw_radar()
+
+
+func _draw_radar() -> void:
+	var r := 74.0
+	var c := Vector2(20 + r, 20 + r)
+	draw_circle(c, r, Color(0.05, 0.07, 0.05, 0.5))
+	draw_arc(c, r, 0.0, TAU, 40, Color(0.75, 0.8, 0.65, 0.55), 2.0)
+	draw_line(c - Vector2(r, 0), c + Vector2(r, 0), Color(1, 1, 1, 0.08), 1.0)
+	draw_line(c - Vector2(0, r), c + Vector2(0, r), Color(1, 1, 1, 0.08), 1.0)
+	var inv := Basis(Vector3.UP, player.yaw).inverse()
+	var scale_px := r / 38.0
+	for n in get_tree().get_nodes_in_group("enemies"):
+		var e := n as Enemy
+		if e == null or not e.radar_visible():
+			continue
+		var local := inv * (e.global_position - player.global_position)
+		var p := Vector2(local.x, local.z) * scale_px
+		if p.length() > r - 5.0:
+			p = p.normalized() * (r - 5.0)
+		draw_circle(c + p, 4.0, C_RED)
+	# 玩家箭頭
+	draw_colored_polygon(PackedVector2Array([c + Vector2(0, -8), c + Vector2(6, 6), c + Vector2(-6, 6)]), C_MAIN)
+
+
+func _make_scope_texture() -> ImageTexture:
+	var n := 256
+	var img := Image.create(n, n, false, Image.FORMAT_RGBA8)
+	for y in n:
+		for x in n:
+			var dx := (x + 0.5) / n - 0.5
+			var dy := (y + 0.5) / n - 0.5
+			var r := sqrt(dx * dx + dy * dy)
+			var a := clampf((r - 0.455) / 0.012, 0.0, 1.0)
+			# 鏡內邊緣的暗角
+			var vig := clampf((r - 0.3) / 0.16, 0.0, 1.0) * 0.45
+			img.set_pixel(x, y, Color(0, 0, 0, maxf(a, vig)))
+	return ImageTexture.create_from_image(img)
+
+
+# ---------------------------------------------------------------- 選單
+
+func build_menu(parent: Control) -> void:
+	_menu = Control.new()
+	_menu.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_menu.mouse_filter = Control.MOUSE_FILTER_STOP
+	parent.add_child(_menu)
+	var dim := ColorRect.new()
+	dim.color = Color(0.03, 0.04, 0.05, 0.74)
+	dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	dim.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_menu.add_child(dim)
+	var center := CenterContainer.new()
+	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	center.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_menu.add_child(center)
+	var col := VBoxContainer.new()
+	col.alignment = BoxContainer.ALIGNMENT_CENTER
+	col.add_theme_constant_override("separation", 18)
+	center.add_child(col)
+
+	_menu_title = Label.new()
+	_menu_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_menu_title.add_theme_font_size_override("font_size", 58)
+	_menu_title.add_theme_color_override("font_color", C_ACCENT)
+	col.add_child(_menu_title)
+	_menu_body = Label.new()
+	_menu_body.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_menu_body.add_theme_font_size_override("font_size", 20)
+	_menu_body.add_theme_color_override("font_color", C_MAIN)
+	col.add_child(_menu_body)
+	_menu_buttons = VBoxContainer.new()
+	_menu_buttons.alignment = BoxContainer.ALIGNMENT_CENTER
+	_menu_buttons.add_theme_constant_override("separation", 12)
+	col.add_child(_menu_buttons)
+	_menu.visible = false
+
+	# 手機直拿時蓋住畫面，提示玩家橫放
+	_rotate = ColorRect.new()
+	_rotate.color = Color(0.03, 0.04, 0.05, 0.94)
+	_rotate.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_rotate.mouse_filter = Control.MOUSE_FILTER_STOP
+	_rotate.visible = false
+	parent.add_child(_rotate)
+	var hint := Label.new()
+	hint.text = "請將手機橫放遊玩"
+	hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hint.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	hint.add_theme_font_size_override("font_size", 64)
+	hint.add_theme_color_override("font_color", C_ACCENT)
+	hint.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	hint.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_rotate.add_child(hint)
+
+
+func _clear_buttons() -> void:
+	for ch in _menu_buttons.get_children():
+		_menu_buttons.remove_child(ch)
+		ch.queue_free()
+
+
+func _button(text: String, cb: Callable) -> void:
+	var b := Button.new()
+	b.text = text
+	b.custom_minimum_size = Vector2(300, 58)
+	b.focus_mode = Control.FOCUS_NONE
+	b.add_theme_font_size_override("font_size", 24)
+	b.pressed.connect(cb)
+	var holder := CenterContainer.new()
+	holder.add_child(b)
+	_menu_buttons.add_child(holder)
+
+
+func hide_menu() -> void:
+	_menu.visible = false
+
+
+func show_start() -> void:
+	_menu_title.text = "GUNGUN 3D"
+	var lines := "任務：殲滅據點內的所有敵人\n\n"
+	if touch_mode:
+		lines += "左側搖桿：移動　　右側滑動：瞄準\n"
+		lines += "射擊鍵可按住拖曳壓槍　　下方按鈕：切換槍枝\n"
+		lines += "狙擊槍請按「開鏡」再射擊"
+	else:
+		lines += "WASD 移動　　滑鼠 瞄準　　左鍵 射擊　　右鍵 狙擊鏡\n"
+		lines += "R 換彈　　1–4／滾輪 切換槍枝　　空白鍵 跳躍\n"
+		lines += "Ctrl 蹲下（更準）　　Shift 靜步　　Esc 暫停"
+	_menu_body.text = lines
+	_clear_buttons()
+	_button("開始任務", game.start_game)
+	_menu.visible = true
+
+
+func show_pause() -> void:
+	_menu_title.text = "暫停"
+	_menu_body.text = ""
+	_clear_buttons()
+	_button("繼續", game.toggle_pause)
+	_button("重新開始", game.restart)
+	# 靈敏度滑桿
+	var row := HBoxContainer.new()
+	row.alignment = BoxContainer.ALIGNMENT_CENTER
+	row.add_theme_constant_override("separation", 12)
+	var lab := Label.new()
+	lab.add_theme_font_size_override("font_size", 20)
+	lab.text = "靈敏度 %.2f" % game.sensitivity
+	lab.custom_minimum_size = Vector2(130, 0)
+	row.add_child(lab)
+	var sl := HSlider.new()
+	sl.min_value = 0.3
+	sl.max_value = 3.0
+	sl.step = 0.05
+	sl.value = game.sensitivity
+	sl.custom_minimum_size = Vector2(260, 36)
+	sl.focus_mode = Control.FOCUS_NONE
+	sl.value_changed.connect(func(v: float) -> void:
+		game.set_sensitivity(v)
+		lab.text = "靈敏度 %.2f" % v)
+	row.add_child(sl)
+	_menu_buttons.add_child(row)
+	_menu.visible = true
+
+
+func show_end(win: bool) -> void:
+	_menu_title.text = "任務完成" if win else "任務失敗"
+	_menu_title.add_theme_color_override("font_color", C_ACCENT if win else C_RED)
+	var ws := player.weapons
+	var acc := 0.0
+	if ws.shots_total > 0:
+		acc = 100.0 * ws.hits_total / ws.shots_total
+	var secs := int(game.elapsed)
+	var body := "擊殺 %d / %d　　爆頭擊殺 %d\n" % [game.kills, game.enemies_total, game.headshot_kills]
+	body += "命中率 %.0f%%　　用時 %02d:%02d　　剩餘生命 %d" % [acc, secs / 60, secs % 60, player.hp]
+	_menu_body.text = body
+	_clear_buttons()
+	_button("再玩一次", game.restart)
+	_menu.visible = true

@@ -1,0 +1,74 @@
+name: 部署網頁版到 GitHub Pages
+
+# 每次推送到 main 都會：下載 Godot → 準備中文字型 → 匯出網頁版 → 發佈到 GitHub Pages
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: 4.8-stable
+  # 匯出範本資料夾的版本名稱（把 - 換成 .）
+  GODOT_TEMPLATE_DIR: 4.8.stable
+  # 介面用的繁體中文字型（SIL Open Font License）
+  FONT_URL: https://github.com/notofonts/noto-cjk/raw/main/Sans/SubsetOTF/TC/NotoSansTC-Medium.otf
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 下載 Godot 與匯出範本
+        run: |
+          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}"
+          curl -fsSL -o "$RUNNER_TEMP/godot.zip" "${base}/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          curl -fsSL -o "$RUNNER_TEMP/templates.tpz" "${base}/Godot_v${GODOT_VERSION}_export_templates.tpz"
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot"
+          unzip -q "$RUNNER_TEMP/templates.tpz" -d "$RUNNER_TEMP/tpl"
+          mkdir -p "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}"
+          mv "$RUNNER_TEMP"/tpl/templates/* "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}/"
+          echo "GODOT=$RUNNER_TEMP/godot/Godot_v${GODOT_VERSION}_linux.x86_64" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: 準備中文字型（只保留遊戲用到的字）
+        run: |
+          pip install --quiet fonttools
+          curl -fsSL -o "$RUNNER_TEMP/font.otf" "$FONT_URL"
+          python .github/scripts/make_font.py "$RUNNER_TEMP/font.otf" fonts/ui_font.otf
+
+      - name: 匯出網頁版
+        run: |
+          mkdir -p build/web
+          "$GODOT" --headless --path . --import
+          "$GODOT" --headless --path . --export-release "Web" build/web/index.html
+          ls -la build/web
+          test -f build/web/index.html
+          test -f build/web/index.wasm
+          test -f build/web/index.pck
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: build/web
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

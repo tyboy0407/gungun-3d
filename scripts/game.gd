@@ -1,0 +1,534 @@
+class_name Game
+extends Node3D
+## 主流程：建立玩家、依 EnemySpawns 底下的出生點部署敵人、管理 HUD／觸控介面、
+## 判定勝負、暫停與重新開始。
+##
+## 除錯參數（放在 -- 之後）：
+##   --touch            在 PC 上強制使用觸控介面（滑鼠左鍵當作手指）
+##   --autotest=<資料夾> 自動跑一輪並把截圖存到該資料夾後結束
+
+enum GS { MENU, PLAYING, PAUSED, WON, LOST }
+
+const SETTINGS_PATH := "user://settings.cfg"
+const WEB_FONT_PATH := "res://fonts/ui_font.otf"
+
+var state: GS = GS.MENU
+var touch_mode := false
+var player: Player
+var hud: Hud
+var touch: TouchControls
+var level: Level
+var world: Node3D
+var enemies_total := 0
+var enemies_alive := 0
+var elapsed := 0.0
+var kills := 0
+var headshot_kills := 0
+var sensitivity := 1.0
+
+var _force_touch := false
+var _autotest_dir := ""
+var _ui_root: Control
+
+
+func _enter_tree() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS
+	InputSetup.ensure()
+
+
+func _ready() -> void:
+	for a in OS.get_cmdline_user_args():
+		if a == "--touch":
+			_force_touch = true
+		elif a.begins_with("--autotest="):
+			_autotest_dir = a.substr(11)
+	_load_settings()
+
+	level = $Level
+	level.process_mode = Node.PROCESS_MODE_PAUSABLE
+	world = Node3D.new()
+	world.name = "World"
+	world.process_mode = Node.PROCESS_MODE_PAUSABLE
+	add_child(world)
+	var fx := Node3D.new()
+	fx.name = "Fx"
+	world.add_child(fx)
+	Fx.reset(fx)
+
+	player = Player.new()
+	player.name = "Player"
+	world.add_child(player)
+	var ps: Marker3D = $PlayerSpawn
+	player.global_position = ps.global_position
+	player.yaw = ps.global_rotation.y
+	player.died.connect(_on_player_died)
+
+	_spawn_enemies()
+	_build_ui()
+	set_sensitivity(sensitivity, false)
+
+	var mobile := OS.has_feature("mobile") or OS.has_feature("web_android") or OS.has_feature("web_ios")
+	set_touch_mode(mobile or _force_touch)
+
+	get_tree().paused = true
+	hud.show_start()
+	if _autotest_dir != "":
+		_autotest.call_deferred()
+
+
+# ---------------------------------------------------------------- 建立
+
+func _spawn_enemies() -> void:
+	var spawns := get_node_or_null("EnemySpawns")
+	if spawns == null:
+		return
+	for n in spawns.get_children():
+		var marker := n as Marker3D
+		if marker == null:
+			continue
+		var kind := "rifle"
+		var stationary := false
+		var sp := marker as EnemySpawn
+		if sp != null:
+			kind = sp.kind
+			stationary = sp.stationary
+		var points: Array[Vector3] = [marker.global_position]
+		for ch in marker.get_children():
+			var wp := ch as Marker3D
+			if wp != null:
+				points.append(wp.global_position)
+		var e := Enemy.new()
+		e.name = "Enemy_" + String(marker.name)
+		e.setup(kind, stationary, points)
+		e.player = player
+		world.add_child(e)
+		e.global_position = marker.global_position
+		e.rotation.y = marker.global_rotation.y
+		e.died.connect(_on_enemy_died)
+		enemies_total += 1
+	enemies_alive = enemies_total
+
+
+func _build_ui() -> void:
+	var layer := CanvasLayer.new()
+	layer.name = "UI"
+	add_child(layer)
+	_ui_root = Control.new()
+	_ui_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_ui_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_ui_root.theme = _make_theme()
+	layer.add_child(_ui_root)
+
+	hud = Hud.new()
+	hud.name = "Hud"
+	hud.game = self
+	hud.player = player
+	_ui_root.add_child(hud)
+
+	touch = TouchControls.new()
+	touch.name = "Touch"
+	touch.game = self
+	touch.player = player
+	touch.mouse_debug = _force_touch
+	_ui_root.add_child(touch)
+
+	hud.build_menu(_ui_root)
+
+
+## 介面字型。
+## 網頁版讀不到系統字型，所以部署流程會放一個裁切過的中文字型到 res://fonts/ui_font.otf；
+## 沒有那個檔案時（例如在本機直接執行）就用系統內建的中文字型。
+func _make_theme() -> Theme:
+	var t := Theme.new()
+	t.default_font_size = 20
+	if ResourceLoader.exists(WEB_FONT_PATH):
+		var bundled := load(WEB_FONT_PATH) as Font
+		if bundled != null:
+			t.default_font = bundled
+			return t
+	var f := SystemFont.new()
+	f.font_names = PackedStringArray([
+		"Microsoft JhengHei UI", "Microsoft JhengHei", "PingFang TC", "Noto Sans CJK TC",
+		"Noto Sans TC", "Heiti TC", "sans-serif"])
+	f.font_weight = 600
+	t.default_font = f
+	return t
+
+
+# ---------------------------------------------------------------- 輸入模式
+
+func set_touch_mode(on: bool) -> void:
+	touch_mode = on
+	InputSetup.set_mouse_actions(not on)
+	touch.release_all()
+	touch.visible = on
+	hud.set_touch_mode(on)
+	# 觸控瞄準比滑鼠難，後座力打個折
+	player.recoil_scale = 0.65 if on else 1.0
+	if on:
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	elif state == GS.PLAYING:
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+
+func set_sensitivity(v: float, save := true) -> void:
+	sensitivity = clampf(v, 0.3, 3.0)
+	player.mouse_sens = 0.0022 * sensitivity
+	touch.look_sens = 0.0052 * sensitivity
+	if save:
+		var cfg := ConfigFile.new()
+		cfg.set_value("input", "sensitivity", sensitivity)
+		cfg.save(SETTINGS_PATH)
+
+
+func _load_settings() -> void:
+	var cfg := ConfigFile.new()
+	if cfg.load(SETTINGS_PATH) == OK:
+		sensitivity = float(cfg.get_value("input", "sensitivity", 1.0))
+
+
+func _input(event: InputEvent) -> void:
+	# 依實際使用的輸入裝置自動切換介面
+	if event is InputEventScreenTouch and not touch_mode:
+		set_touch_mode(true)
+	elif event is InputEventKey and touch_mode and not _force_touch:
+		set_touch_mode(false)
+	# PC：遊戲中若滑鼠沒被鎖定（例如瀏覽器按了 Esc），點一下畫面重新鎖定
+	if state == GS.PLAYING and not touch_mode and event is InputEventMouseButton:
+		var mb: InputEventMouseButton = event
+		if mb.pressed and Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
+			Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+			player.weapons.lock_fire(0.2)
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event.is_action_pressed("pause") and (state == GS.PLAYING or state == GS.PAUSED):
+		toggle_pause()
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT and state == GS.PLAYING and _autotest_dir == "":
+		toggle_pause()
+
+
+# ---------------------------------------------------------------- 流程
+
+func start_game() -> void:
+	hud.hide_menu()
+	state = GS.PLAYING
+	get_tree().paused = false
+	player.input_enabled = true
+	player.weapons.lock_fire(0.25)
+	if not touch_mode:
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+	elif OS.has_feature("web"):
+		_enter_mobile_fullscreen()
+
+
+## 手機瀏覽器：按下開始時進入全螢幕並鎖定橫向（瀏覽器不支援時會被忽略，例如 iPhone 的 Safari）
+func _enter_mobile_fullscreen() -> void:
+	if DisplayServer.window_get_mode() != DisplayServer.WINDOW_MODE_FULLSCREEN:
+		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN)
+	JavaScriptBridge.eval("""
+		setTimeout(function () {
+			try {
+				if (screen.orientation && screen.orientation.lock) {
+					screen.orientation.lock('landscape').catch(function () {});
+				}
+			} catch (e) {}
+		}, 400);
+	""", true)
+
+
+func toggle_pause() -> void:
+	if state == GS.PLAYING:
+		state = GS.PAUSED
+		get_tree().paused = true
+		touch.release_all()
+		InputSetup.release_all()
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+		hud.show_pause()
+	elif state == GS.PAUSED:
+		start_game()
+
+
+func restart() -> void:
+	touch.release_all()
+	InputSetup.release_all()
+	get_tree().paused = false
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	get_tree().reload_current_scene()
+
+
+func _process(delta: float) -> void:
+	if state == GS.PLAYING:
+		elapsed += delta
+
+
+func _on_enemy_died(enemy: Enemy, headshot: bool) -> void:
+	kills += 1
+	enemies_alive -= 1
+	if headshot:
+		headshot_kills += 1
+		hud.add_feed("爆頭擊殺  %s" % enemy.label, Hud.C_ACCENT)
+	else:
+		hud.add_feed("擊殺  %s" % enemy.label)
+	# 掉落補給
+	var roll := randf()
+	if roll < 0.3:
+		_drop("med", enemy.global_position)
+	elif roll < 0.75:
+		_drop("ammo", enemy.global_position)
+	if enemies_alive <= 0 and state == GS.PLAYING:
+		_finish(true)
+
+
+func _drop(kind: String, pos: Vector3) -> void:
+	var p := Pickup.new()
+	p.kind = kind
+	world.add_child(p)
+	p.global_position = pos + Vector3(0, 0.45, 0)
+	p.collected.connect(func(k: String) -> void:
+		hud.notify("+30 生命" if k == "med" else "彈藥補給"))
+
+
+func _on_player_died() -> void:
+	if state == GS.PLAYING:
+		_finish(false)
+
+
+func _finish(win: bool) -> void:
+	state = GS.WON if win else GS.LOST
+	player.input_enabled = false
+	if win:
+		player.god_mode = true
+	touch.release_all()
+	InputSetup.release_all()
+	await get_tree().create_timer(1.6).timeout
+	if not is_inside_tree():
+		return
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	hud.show_end(win)
+
+
+# ---------------------------------------------------------------- 自動測試（截圖）
+
+func _wait(t: float) -> void:
+	await get_tree().create_timer(t).timeout
+
+
+func _snap(shot_name: String) -> void:
+	await RenderingServer.frame_post_draw
+	var img := get_viewport().get_texture().get_image()
+	img.save_png(_autotest_dir.path_join(shot_name + ".png"))
+	print("[autotest] saved ", shot_name)
+
+
+## 以真正的輸入事件觸發動作（下一幀生效，和玩家實際按鍵的時序相同）
+func _act(action: String, pressed: bool) -> void:
+	var ev := InputEventAction.new()
+	ev.action = action
+	ev.pressed = pressed
+	Input.parse_input_event(ev)
+
+
+func _touch(index: int, window_pos: Vector2, pressed: bool) -> void:
+	var ev := InputEventScreenTouch.new()
+	ev.index = index
+	ev.position = window_pos
+	ev.pressed = pressed
+	Input.parse_input_event(ev)
+
+
+func _touch_drag(index: int, window_pos: Vector2, rel: Vector2) -> void:
+	var ev := InputEventScreenDrag.new()
+	ev.index = index
+	ev.position = window_pos
+	ev.relative = rel
+	Input.parse_input_event(ev)
+
+
+## 模擬手指操作：射擊鍵、搖桿、滑動瞄準、切槍（座標以視窗像素送出，順便驗證畫面縮放換算）
+func _touch_test() -> void:
+	var ft := get_viewport().get_final_transform()
+	var sz := touch.size
+	var ws := player.weapons
+	print("[touch] canvas=", sz, " window=", get_window().size)
+
+	var fire_pos: Vector2 = ft * Vector2(sz.x - 165, sz.y - 170)
+	var shots := ws.shots_total
+	_touch(1, fire_pos, true)
+	await _wait(0.5)
+	_touch(1, fire_pos, false)
+	await _wait(0.2)
+	print("[touch] fire button: shots fired = ", ws.shots_total - shots)
+
+	var joy: Vector2 = ft * Vector2(150, sz.y - 150)
+	var start := player.global_position
+	_touch(2, joy, true)
+	await _wait(0.05)
+	_touch_drag(2, joy + ft.basis_xform(Vector2(0, -80)), ft.basis_xform(Vector2(0, -80)))
+	await _wait(0.8)
+	_touch(2, joy, false)
+	await _wait(0.2)
+	print("[touch] joystick forward: moved = ", player.global_position - start)
+
+	var cr: Vector2 = ft * Vector2(sz.x - 62, sz.y - 72)
+	_touch(5, cr, true)
+	await _wait(0.05)
+	_touch(5, cr, false)
+	await _wait(0.4)
+	print('[touch] crouch toggle: touch_crouch=', player.touch_crouch, ' crouching=', player.crouching)
+	_touch(5, cr, true)
+	await _wait(0.05)
+	_touch(5, cr, false)
+	await _wait(0.4)
+	var look_pos: Vector2 = ft * Vector2(sz.x * 0.62, sz.y * 0.4)
+	var yaw0 := player.yaw
+	_touch(3, look_pos, true)
+	await _wait(0.05)
+	_touch_drag(3, look_pos + ft.basis_xform(Vector2(120, 0)), ft.basis_xform(Vector2(120, 0)))
+	await _wait(0.1)
+	_touch(3, look_pos, false)
+	await _wait(0.1)
+	print("[touch] look drag 120px: yaw change deg = ", rad_to_deg(player.yaw - yaw0))
+
+	var slot: Vector2 = ft * Vector2(sz.x * 0.5 + 104.0 * 1.5, sz.y - 37.0)
+	_touch(4, slot, true)
+	await _wait(0.05)
+	_touch(4, slot, false)
+	await _wait(0.8)
+	print("[touch] tap 4th weapon slot: current = ", ws.current_data().id)
+	ws.switch_to(1)
+	await _wait(0.6)
+
+
+func _look(pos: Vector3, yaw_deg: float, pitch_deg: float) -> void:
+	player.global_position = pos
+	player.velocity = Vector3.ZERO
+	player.yaw = deg_to_rad(yaw_deg)
+	player.pitch = deg_to_rad(pitch_deg)
+	player.recoil_target = Vector2.ZERO
+	player.recoil_current = Vector2.ZERO
+
+
+func _autotest() -> void:
+	DirAccess.make_dir_recursive_absolute(_autotest_dir)
+	print("[autotest] start, enemies=", enemies_total)
+	await _wait(0.4)
+	await _snap("00_menu")
+	player.god_mode = true
+	start_game()
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	await _wait(1.0)
+	await _snap("01_spawn")
+
+	# 敵人近照（走到廣場步槍兵面前）
+	_look(Vector3(-2, 0.1, -3.6), 180.0, -2.0)
+	await _wait(0.7)
+	await _snap("02_enemy")
+
+	# 四把槍：待機與連射中的畫面（檢查槍模與後座力）
+	for i in 4:
+		_look(Vector3(0, 0.1, 26), 0.0, 0.0)
+		player.weapons.switch_to(i)
+		await _wait(1.0)
+		await _snap("1%d_weapon_idle" % i)
+		_act("fire", true)
+		var peak := Vector2.ZERO
+		for k in 5:
+			await _wait(0.09)
+			if player.recoil_current.x > peak.x:
+				peak = player.recoil_current
+		await _snap("1%d_weapon_firing" % i)
+		print("[autotest] weapon ", i, " peak recoil = ", peak, " mag=", player.weapons.mags[i],
+			" fps=", Engine.get_frames_per_second())
+		_act("fire", false)
+		await _wait(1.5)
+	player.weapons.switch_to(2)
+	await _wait(0.9)
+	_act("aim", true)
+	await _wait(0.1)
+	_act("aim", false)
+	await _wait(0.5)
+	await _snap("20_scope")
+	player.weapons.switch_to(1)
+
+	# 幾個場景視角
+	var views := [
+		["30_plaza", Vector3(-13, 0.1, 16), -40.0, -3.0],
+		["31_platform", Vector3(8, 0.1, 15), -60.0, 4.0],
+		["32_warehouse", Vector3(-16, 0.1, 2), 90.0, 0.0],
+		["33_north", Vector3(-2, 0.1, -11), 20.0, 2.0],
+		["34_on_platform", Vector3(14, 1.8, 6), 150.0, -6.0],
+	]
+	for v in views:
+		var shot: String = v[0]
+		var pos: Vector3 = v[1]
+		var yw: float = v[2]
+		var pt: float = v[3]
+		_look(pos, yw, pt)
+		await _wait(0.5)
+		await _snap(shot)
+
+	# 俯視全圖
+	var top := Camera3D.new()
+	top.projection = Camera3D.PROJECTION_ORTHOGONAL
+	top.size = 66.0
+	top.far = 200.0
+	add_child(top)
+	top.global_position = Vector3(0, 80, 0)
+	top.rotation_degrees = Vector3(-90, 0, 0)
+	top.current = true
+	_ui_root.visible = false
+	await _wait(0.3)
+	await _snap("40_overview")
+	top.queue_free()
+	player.cam.current = true
+	_ui_root.visible = true
+
+	# 觸控介面
+	_force_touch = true
+	set_touch_mode(true)
+	_look(Vector3(0, 0.1, 14), 0.0, 0.0)
+	await _wait(0.5)
+	await _snap("50_touch_ui")
+	await _touch_test()
+	set_touch_mode(false)
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+	# 讓敵人實際交戰一段時間，記錄 AI 行為
+	_look(Vector3(0, 0.1, 10), 0.0, 0.0)
+	for step in 6:
+		await _wait(2.0)
+		var line := ""
+		for n in get_tree().get_nodes_in_group("enemies"):
+			var e := n as Enemy
+			line += "%s:%d(%.0f,%.0f) " % [e.kind.substr(0, 2), e.state, e.global_position.x, e.global_position.z]
+		print("[autotest] t=", (step + 1) * 2, " dmg_taken=", player.damage_taken, " | ", line)
+	await _snap("60_combat")
+
+	# 用步槍掃射最近的敵人，確認命中與擊殺流程
+	var nearest: Enemy = null
+	for n in get_tree().get_nodes_in_group("enemies"):
+		var e2 := n as Enemy
+		if nearest == null or e2.global_position.distance_to(player.global_position) < nearest.global_position.distance_to(player.global_position):
+			nearest = e2
+	if nearest != null:
+		for k in 40:
+			if not is_instance_valid(nearest) or nearest.state == Enemy.St.DEAD:
+				break
+			var to := nearest.global_position + Vector3(0, 1.2, 0) - player.cam.global_position
+			player.yaw = atan2(-to.x, -to.z)
+			player.pitch = atan2(to.y, Vector2(to.x, to.z).length())
+			player.recoil_target = Vector2.ZERO
+			player.recoil_current = Vector2.ZERO
+			Input.action_press("fire")
+			await _wait(0.1)
+		Input.action_release("fire")
+	await _wait(0.4)
+	await _snap("61_after_kill")
+	print("[autotest] kills=", kills, " alive=", enemies_alive, " shots=", player.weapons.shots_total,
+		" hits=", player.weapons.hits_total)
+	print("[autotest] done")
+	get_tree().quit()

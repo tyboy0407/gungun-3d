@@ -1,0 +1,13 @@
+# Godot 4+ specific ignores
+.godot/
+/android/
+
+# 網頁版匯出結果（由 GitHub Actions 產生）
+/build/
+
+# 網頁版用的中文字型（由 GitHub Actions 下載並裁切，不放進版本庫）
+/fonts/ui_font.otf
+/fonts/ui_font.otf.import
+
+# 本機工具設定
+.claude/

@@ -1,0 +1,533 @@
+class_name WeaponSystem
+extends Node3D
+## 武器系統（掛在玩家攝影機底下）：切槍、射擊、換彈、後座力、開鏡與第一人稱槍模動畫。
+
+signal weapon_changed(index: int)
+signal fired
+signal hit_confirmed(headshot: bool, killed: bool)
+
+enum St { READY, SWITCH_OUT, SWITCH_IN, RELOAD }
+
+## 槍模縮小後貼近鏡頭擺放，視覺大小不變，但不會穿進牆裡
+const VM_SCALE := 0.25
+
+var player: Player
+var data: Array[WeaponData] = []
+var mags: Array[int] = []
+var reserves: Array[int] = []
+var current := 1
+var state: St = St.SWITCH_IN
+var scoped := false
+var active := true
+var shots_total := 0
+var hits_total := 0
+
+var _models: Array[Node3D] = []
+var _vm: Node3D
+var _flash: MeshInstance3D
+var _light: OmniLight3D
+var _timer := 0.0
+var _reload_total := 1.0
+var _reload_stage := 0
+var _cooldown := 0.0
+var _fire_lock := 0.0
+var _buffer := 0.0
+var _pending := -1
+var _spray := 0.0
+var _since_shot := 99.0
+var _bloom := 0.0
+var _want_rescope := false
+var _lower := 1.0
+var _kick_z := 0.0
+var _kick_r := 0.0
+var _sway := Vector2.ZERO
+var _bob_t := 0.0
+var _cycle_t := -1.0
+var _cycle_snd := false
+var _flash_t := 0.0
+
+
+func _ready() -> void:
+	data = WeaponData.all()
+	_vm = Node3D.new()
+	_vm.name = "ViewModel"
+	_vm.scale = Vector3.ONE * VM_SCALE
+	add_child(_vm)
+	for d in data:
+		mags.append(d.mag_size)
+		reserves.append(d.reserve)
+		var m := GunBuilder.build(d.id, true)
+		m.visible = false
+		_vm.add_child(m)
+		_models.append(m)
+
+	_flash = MeshInstance3D.new()
+	var q := QuadMesh.new()
+	q.size = Vector2(0.34, 0.34)
+	_flash.mesh = q
+	_flash.material_override = Fx.flash_material()
+	_flash.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_flash.visible = false
+	_vm.add_child(_flash)
+
+	_light = OmniLight3D.new()
+	_light.light_color = Color(1.0, 0.78, 0.45)
+	_light.omni_range = 7.0
+	_light.light_energy = 0.0
+	_light.position = Vector3(0.1, -0.05, -0.6)
+	add_child(_light)
+
+	_begin_draw()
+
+
+func current_data() -> WeaponData:
+	return data[current]
+
+
+func set_active(on: bool) -> void:
+	active = on
+	if not on:
+		_set_scope(false)
+		_want_rescope = false
+		_vm.visible = false
+
+
+func lock_fire(t: float) -> void:
+	_fire_lock = maxf(_fire_lock, t)
+
+
+func _can_input() -> bool:
+	return active and player.input_enabled and player.alive
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	if not _can_input():
+		return
+	for i in data.size():
+		if event.is_action_pressed("weapon_%d" % (i + 1)):
+			switch_to(i)
+			return
+	if event.is_action_pressed("weapon_next"):
+		switch_to((_target_index() + 1) % data.size())
+	elif event.is_action_pressed("weapon_prev"):
+		switch_to((_target_index() + data.size() - 1) % data.size())
+
+
+func _target_index() -> int:
+	return _pending if state == St.SWITCH_OUT else current
+
+
+func switch_to(i: int) -> void:
+	if i < 0 or i >= data.size():
+		return
+	if i == _target_index():
+		return
+	_set_scope(false)
+	_want_rescope = false
+	_pending = i
+	if state != St.SWITCH_OUT:
+		state = St.SWITCH_OUT
+		_timer = 0.12
+
+
+func _begin_draw() -> void:
+	for m in _models:
+		m.visible = false
+	_models[current].visible = true
+	state = St.SWITCH_IN
+	_timer = data[current].draw_time
+	_lower = 1.0
+	_cycle_t = -1.0
+	_spray = 0.0
+	_bloom = 0.0
+	_buffer = 0.0
+	Sfx.play("draw", -8.0)
+	weapon_changed.emit(current)
+
+
+## 目前的散佈角度（度）。準星的開合就是依這個數值畫的。
+func current_spread() -> float:
+	var d := data[current]
+	var s := d.spread_base
+	if d.scope_fov > 0.0 and scoped:
+		s = d.scope_spread
+	s += d.spread_move * clampf((player.speed_ratio() - 0.3) / 0.7, 0.0, 1.0)
+	if not player.is_on_floor():
+		s += d.spread_air
+	s += _bloom
+	if player.crouching:
+		s *= 0.7
+	return s
+
+
+## 換彈進度 0~1；沒有在換彈時回傳 -1
+func reload_progress() -> float:
+	if state != St.RELOAD:
+		return -1.0
+	var d := data[current]
+	if d.shell_reload:
+		return float(mags[current]) / float(d.mag_size)
+	return clampf(1.0 - _timer / _reload_total, 0.0, 1.0)
+
+
+func start_reload() -> void:
+	var d := data[current]
+	if state != St.READY or mags[current] >= d.mag_size or reserves[current] == 0:
+		return
+	_set_scope(false)
+	_want_rescope = false
+	state = St.RELOAD
+	_reload_stage = 0
+	if d.shell_reload:
+		_timer = d.shell_time + 0.2
+	else:
+		_timer = d.reload_time
+		_reload_total = d.reload_time
+		Sfx.play("mag_out", -4.0)
+
+
+## 撿到彈藥箱：補充所有非無限備彈的槍
+func add_ammo() -> bool:
+	var any := false
+	for i in data.size():
+		var d := data[i]
+		if d.reserve < 0:
+			continue
+		if reserves[i] < d.reserve_max:
+			reserves[i] = mini(reserves[i] + d.mag_size, d.reserve_max)
+			any = true
+	return any
+
+
+func _process(delta: float) -> void:
+	_cooldown = maxf(_cooldown - delta, 0.0)
+	_fire_lock = maxf(_fire_lock - delta, 0.0)
+	_buffer = maxf(_buffer - delta, 0.0)
+	_since_shot += delta
+	var d := data[current]
+
+	# 停火後，噴射軌跡與散佈逐漸恢復
+	if _since_shot > d.spray_reset:
+		_spray = maxf(_spray - 14.0 * delta, 0.0)
+	_bloom = maxf(_bloom - d.spread_recover * delta, 0.0)
+
+	if _can_input():
+		_handle_input(d)
+	_update_state(delta, d)
+	_update_scope(delta, d)
+	_update_viewmodel(delta, d)
+
+
+func _handle_input(d: WeaponData) -> void:
+	if Input.is_action_just_pressed("reload"):
+		start_reload()
+
+	if d.scope_fov > 0.0 and Input.is_action_just_pressed("aim") and state == St.READY:
+		if scoped or _want_rescope:
+			_set_scope(false)
+			_want_rescope = false
+		elif _cooldown <= 0.0:
+			_set_scope(true)
+		else:
+			_want_rescope = true
+
+	var trigger := false
+	if d.auto:
+		trigger = Input.is_action_pressed("fire")
+	else:
+		if Input.is_action_just_pressed("fire"):
+			_buffer = 0.14
+		trigger = _buffer > 0.0
+	if not trigger or _fire_lock > 0.0:
+		return
+	# 散彈槍裝填途中可以直接開槍中斷
+	if state == St.RELOAD and d.shell_reload and mags[current] > 0:
+		state = St.READY
+	if state == St.READY and _cooldown <= 0.0:
+		_buffer = 0.0
+		_fire(d)
+
+
+func _update_state(delta: float, d: WeaponData) -> void:
+	match state:
+		St.SWITCH_OUT:
+			_timer -= delta
+			if _timer <= 0.0:
+				current = _pending
+				_begin_draw()
+		St.SWITCH_IN:
+			_timer -= delta
+			if _timer <= 0.0:
+				state = St.READY
+		St.RELOAD:
+			_timer -= delta
+			if d.shell_reload:
+				if _timer <= 0.0:
+					mags[current] += 1
+					if reserves[current] > 0:
+						reserves[current] -= 1
+					Sfx.play("shell", -3.0, randf_range(0.95, 1.05))
+					if mags[current] < d.mag_size and reserves[current] != 0:
+						_timer = d.shell_time
+					else:
+						state = St.READY
+						_cooldown = maxf(_cooldown, 0.35)
+						Sfx.play("pump", -4.0)
+			else:
+				var prog := 1.0 - _timer / _reload_total
+				if _reload_stage == 0 and prog > 0.55:
+					_reload_stage = 1
+					Sfx.play("mag_in", -3.0)
+				elif _reload_stage == 1 and prog > 0.85:
+					_reload_stage = 2
+					Sfx.play("bolt", -4.0)
+				if _timer <= 0.0:
+					var need := d.mag_size - mags[current]
+					if reserves[current] < 0:
+						mags[current] = d.mag_size
+					else:
+						var take := mini(need, reserves[current])
+						mags[current] += take
+						reserves[current] -= take
+					state = St.READY
+		St.READY:
+			# 打空自動換彈
+			if mags[current] == 0 and reserves[current] != 0 and _cooldown <= 0.0 \
+					and _since_shot > 0.2 and _can_input():
+				start_reload()
+
+
+# ---------------------------------------------------------------- 射擊
+
+func _fire(d: WeaponData) -> void:
+	if mags[current] <= 0:
+		Sfx.play("click", -2.0)
+		_cooldown = 0.25
+		start_reload()
+		return
+	mags[current] -= 1
+	shots_total += 1
+	_cooldown = d.fire_interval
+	_since_shot = 0.0
+
+	var spread := current_spread()
+	var origin := player.cam.global_position
+	var aim := player.cam.global_basis
+	var muzzle := _muzzle_pos(aim, origin)
+	var hit_any := false
+	var head_any := false
+	var kill_any := false
+	for i in d.pellets:
+		var dir := _spread_dir(aim, spread + d.pellet_spread)
+		var res := _cast(origin, dir, d, muzzle)
+		if res & 1:
+			hit_any = true
+		if res & 2:
+			head_any = true
+		if res & 4:
+			kill_any = true
+	if hit_any:
+		hits_total += 1
+		hit_confirmed.emit(head_any, kill_any)
+		if kill_any:
+			Sfx.play("headshot" if head_any else "kill", -5.0)
+		else:
+			Sfx.play("hit", -6.0)
+
+	# 後座力：依噴射軌跡讓鏡頭上跳（蹲下時減少 25%）
+	var idx := mini(int(_spray), d.pattern.size() - 1)
+	var r := d.pattern[idx]
+	var mult := 0.75 if player.crouching else 1.0
+	player.apply_recoil(
+		(r.x + randf_range(-d.recoil_jitter.x, d.recoil_jitter.x)) * mult,
+		(r.y + randf_range(-d.recoil_jitter.y, d.recoil_jitter.y)) * mult,
+		d.recoil_recover, d.recoil_delay)
+	_spray += 1.0
+	_bloom = minf(_bloom + d.spread_shot, d.spread_max)
+
+	# 槍模後座、火光、聲音
+	_kick_z += d.kick_z
+	_kick_r += d.kick_rot
+	_show_flash()
+	Sfx.play(d.sound, d.volume - 2.0, randf_range(0.96, 1.04))
+	if d.cycle != "":
+		_cycle_t = 0.0
+		_cycle_snd = false
+	if scoped:
+		# 狙擊槍開槍後暫時退鏡，拉栓完成再自動開鏡
+		_set_scope(false)
+		_want_rescope = mags[current] > 0
+	fired.emit()
+	get_tree().call_group("enemies", "hear_noise", player.global_position, d.noise_radius)
+
+
+func _spread_dir(aim: Basis, spread_deg: float) -> Vector3:
+	var ang := randf() * TAU
+	var r := randf() * tan(deg_to_rad(spread_deg))
+	return (-aim.z + aim.x * cos(ang) * r + aim.y * sin(ang) * r).normalized()
+
+
+## 射線判定。回傳位元旗標：1 = 打中敵人、2 = 爆頭、4 = 擊殺
+func _cast(origin: Vector3, dir: Vector3, d: WeaponData, muzzle: Vector3) -> int:
+	var space := get_world_3d().direct_space_state
+	var q := PhysicsRayQueryParameters3D.create(origin, origin + dir * 250.0, 1 | 8)
+	q.collide_with_areas = true
+	q.collide_with_bodies = true
+	var hit := space.intersect_ray(q)
+	var end := origin + dir * 120.0
+	var flags := 0
+	if not hit.is_empty():
+		end = hit["position"]
+		var collider: Object = hit["collider"]
+		var normal: Vector3 = hit["normal"]
+		if collider is Area3D and collider.has_meta("enemy"):
+			var enemy: Enemy = collider.get_meta("enemy")
+			var part: String = collider.get_meta("part")
+			var dist := origin.distance_to(end)
+			var fall := clampf((dist - d.falloff_start) / maxf(d.falloff_end - d.falloff_start, 0.01), 0.0, 1.0)
+			var dmg := d.damage * lerpf(1.0, d.falloff_min, fall)
+			if part == "head":
+				dmg *= d.head_mult
+				flags |= 2
+			elif part == "legs":
+				dmg *= d.leg_mult
+			flags |= 1
+			Fx.blood(end, -dir)
+			if enemy.take_hit(dmg, part, dir, player.global_position):
+				flags |= 4
+		else:
+			var surf := "sand"
+			if collider.has_meta("surf"):
+				surf = collider.get_meta("surf")
+			Fx.impact(end, normal, surf)
+	var start := muzzle
+	if start.distance_to(end) > 4.0:
+		start = muzzle + (end - muzzle).normalized() * 1.2
+	Fx.tracer(start, end, d.tracer_width)
+	return flags
+
+
+func _muzzle_pos(aim: Basis, origin: Vector3) -> Vector3:
+	if scoped:
+		return origin - aim.y * 0.12 - aim.z * 0.5
+	var mk: Node3D = _models[current].get_node("Muzzle")
+	return mk.global_position
+
+
+func _show_flash() -> void:
+	_light.light_energy = 2.2
+	if scoped:
+		return
+	var mk: Node3D = _models[current].get_node("Muzzle")
+	_flash.position = mk.position + Vector3(0, 0, -0.1)
+	_flash.rotation.z = randf() * TAU
+	var s := randf_range(0.75, 1.2)
+	if data[current].pellets > 1 or data[current].scope_fov > 0.0:
+		s *= 1.5
+	_flash.scale = Vector3(s, s, s)
+	_flash.visible = true
+	_flash_t = 0.045
+
+
+# ---------------------------------------------------------------- 開鏡
+
+func _set_scope(on: bool) -> void:
+	if scoped == on:
+		return
+	scoped = on
+	player.sens_scale = (data[current].scope_fov / Player.BASE_FOV) if on else 1.0
+
+
+func _update_scope(delta: float, d: WeaponData) -> void:
+	if _want_rescope and state == St.READY and _cooldown <= 0.12 and _can_input():
+		_want_rescope = false
+		if mags[current] > 0:
+			_set_scope(true)
+	var target_fov := Player.BASE_FOV
+	if scoped and d.scope_fov > 0.0:
+		target_fov = d.scope_fov
+	player.cam.fov = lerpf(player.cam.fov, target_fov, 1.0 - exp(-24.0 * delta))
+
+
+# ---------------------------------------------------------------- 槍模動畫
+
+func _update_viewmodel(delta: float, d: WeaponData) -> void:
+	_vm.visible = active and not scoped
+
+	if _flash_t > 0.0:
+		_flash_t -= delta
+		if _flash_t <= 0.0:
+			_flash.visible = false
+	_light.light_energy = lerpf(_light.light_energy, 0.0, 1.0 - exp(-40.0 * delta))
+
+	# 收槍 / 舉槍 / 換彈時把槍壓低
+	var lower_target := 0.0
+	var tilt_target := 0.0
+	match state:
+		St.SWITCH_OUT:
+			lower_target = 1.0
+		St.RELOAD:
+			if d.shell_reload:
+				lower_target = 0.3
+				tilt_target = 0.35
+			elif _timer > 0.32:
+				lower_target = 0.72
+				tilt_target = 0.3
+	_lower = lerpf(_lower, lower_target, 1.0 - exp(-13.0 * delta))
+
+	# 後座：槍往後頂、槍口上揚，再彈回
+	_kick_z = lerpf(_kick_z, 0.0, 1.0 - exp(-15.0 * delta))
+	_kick_r = lerpf(_kick_r, 0.0, 1.0 - exp(-12.0 * delta))
+
+	# 視角轉動時槍會稍微落後
+	var ld := player.take_look_delta()
+	var sway_target := Vector2(clampf(-ld.x * 1.4, -0.035, 0.035), clampf(ld.y * 1.4, -0.035, 0.035))
+	_sway = _sway.lerp(sway_target, 1.0 - exp(-9.0 * delta))
+
+	# 走路晃動
+	var ratio := clampf(player.speed_ratio(), 0.0, 1.2)
+	if player.is_on_floor():
+		_bob_t += delta * (4.0 + ratio * 7.5)
+	var bob := Vector2(cos(_bob_t * 0.5), -absf(sin(_bob_t * 0.5))) * 0.007 * ratio
+
+	var pos := d.view_pos
+	var rot := Vector3(0.0, deg_to_rad(2.5), 0.0)
+	pos.y -= _lower * 0.24
+	rot.x -= _lower * 0.85
+	rot.z += tilt_target * _lower
+	pos.z += _kick_z
+	pos.y += _kick_z * 0.12
+	rot.x += deg_to_rad(_kick_r)
+	pos.x += _sway.x + bob.x
+	pos.y += _sway.y + bob.y
+	rot.y += _sway.x * 1.2
+	rot.x -= _sway.y * 1.2
+
+	# 拉栓 / 上膛動畫
+	if _cycle_t >= 0.0:
+		_cycle_t += delta
+		if d.cycle == "pump":
+			var k := clampf((_cycle_t - 0.2) / 0.42, 0.0, 1.0)
+			var pump: Node3D = _models[current].get_node("Pump")
+			pump.position.z = sin(k * PI) * 0.085
+			if not _cycle_snd and _cycle_t > 0.22:
+				_cycle_snd = true
+				Sfx.play("pump", -4.0)
+			if _cycle_t > 0.7:
+				_cycle_t = -1.0
+		elif d.cycle == "bolt":
+			var k2 := clampf((_cycle_t - 0.28) / 0.8, 0.0, 1.0)
+			var a := sin(k2 * PI)
+			rot.z -= a * 0.28
+			pos.y -= a * 0.03
+			pos.x -= a * 0.02
+			if not _cycle_snd and _cycle_t > 0.4:
+				_cycle_snd = true
+				Sfx.play("bolt", -3.0, 0.85)
+			if _cycle_t > 1.15:
+				_cycle_t = -1.0
+		else:
+			_cycle_t = -1.0
+
+	_vm.position = pos * VM_SCALE
+	_vm.rotation = rot
