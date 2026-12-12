@@ -1,32 +1,49 @@
 @tool
 class_name Level
 extends Node3D
-## 原創關卡「沙塵據點」：沙漠小鎮裡的武裝據點，全部以程式產生幾何體。
-## 這是 @tool 腳本，所以在 Godot 編輯器開啟 main.tscn 時也看得到地圖，方便擺放敵人。
+## 關卡產生器：三張原創地圖全部以程式產生幾何體。
+##   desert 沙漠據點（這個檔案）、town 廢墟城鎮（level_town.gd）、farm 農莊糧倉（level_farm.gd）
+## 這是 @tool 腳本，在 Godot 編輯器開啟 main.tscn 時會依 preview_map 顯示地圖。
 ##
 ## 座標：X 往東為正、Z 往南為正、Y 往上。可活動範圍約 X、Z ∈ [-30, 30]。
+## 每張地圖除了幾何體，還要設定 player_spawn 並用 add_spawn() 登記敵人出生點；
+## 戰鬥時依邦國的守軍人數，從前面開始取用出生點。
+##
+## 沙漠據點的分區：
 ##   南區 (z 18~30)   ：玩家出生的院子
 ##   中區 (z -10~18)  ：西側倉庫、中央廣場、東側高台
 ##   北區 (z -30~-10) ：貨櫃場、瞭望塔、警衛室
-##
-## 想改地圖：調整下面各個 _zone_xxx() 函式裡的 box() / crate() / wall_x() 呼叫即可。
 
+@export_enum("desert", "town", "farm") var preview_map := "desert"
+
+var map_id := "desert"
+var sky_id := "day"
+var player_spawn := Vector3(0, 0.1, 26)
+var player_yaw := 0.0
+## 敵人出生點：{kind, pos, path, still, yaw}
+var spawns: Array[Dictionary] = []
 var nav_region: NavigationRegion3D
+var rng := RandomNumberGenerator.new()
 var _geo: Node3D
 var _decor: Node3D
-var _rng := RandomNumberGenerator.new()
 
 
 func _ready() -> void:
-	build()
+	if Engine.is_editor_hint():
+		build(preview_map, "day")
 
 
-func build() -> void:
+func build(p_map := "desert", p_sky := "day") -> void:
+	map_id = p_map
+	sky_id = p_sky
 	var old := get_node_or_null("Generated")
 	if old != null:
 		remove_child(old)
 		old.queue_free()
-	_rng.seed = 20260
+	rng.seed = 20260
+	spawns.clear()
+	player_spawn = Vector3(0, 0.1, 26)
+	player_yaw = 0.0
 	var holder := Node3D.new()
 	holder.name = "Generated"
 	add_child(holder)
@@ -39,17 +56,56 @@ func build() -> void:
 	holder.add_child(_decor)
 
 	_environment(holder)
+	match map_id:
+		"town":
+			LevelTown.build(self)
+		"farm":
+			LevelFarm.build(self)
+		_:
+			_build_desert()
+	if not Engine.is_editor_hint():
+		_bake_navigation()
+
+
+func _build_desert() -> void:
 	_ground()
-	_perimeter()
+	perimeter(["plaster_a", "plaster_b", "plaster_c", "plaster_a", "brick", "plaster_b"])
 	_dividers()
 	_zone_spawn_yard()
 	_zone_warehouse()
 	_zone_plaza()
 	_zone_platform()
 	_zone_north_yard()
-	_skyline()
-	if not Engine.is_editor_hint():
-		_bake_navigation()
+	skyline(["plaster_a", "plaster_b", "plaster_c"])
+
+	player_spawn = Vector3(0, 0.1, 26)
+	add_spawn("rifle", Vector3(-2, 0.1, 0), [Vector3(7, 0.1, 8)])
+	add_spawn("rifle", Vector3(0, 0.1, -8), [Vector3(-9, 0.1, -7)])
+	add_spawn("shotgun", Vector3(-21, 0.1, 2), [Vector3(-17.5, 0.1, -3)])
+	add_spawn("rifle", Vector3(-22, 0.1, 13), [Vector3(-8, 0.1, 16)])
+	add_spawn("rifle", Vector3(19, 1.75, 1), [Vector3(25, 1.75, 5), Vector3(15, 1.75, -5)])
+	add_spawn("shotgun", Vector3(24, 0.1, 13), [Vector3(29, 0.1, 2)])
+	add_spawn("rifle", Vector3(-6, 0.1, -14), [Vector3(4, 0.1, -16)])
+	add_spawn("rifle", Vector3(4, 0.1, -26), [Vector3(15, 0.1, -18)])
+	add_spawn("sniper", Vector3(22, 4.4, -24), [], true, 180.0)
+	add_spawn("shotgun", Vector3(-26, 0.1, -26), [Vector3(-17, 0.1, -24)])
+	add_spawn("rifle", Vector3(-24, 0.1, -14), [Vector3(-12, 0.1, -12.5)])
+	add_spawn("shotgun", Vector3(12, 0.1, -27), [Vector3(5, 0.1, -27)])
+
+
+## 登記一個敵人出生點。path 是巡邏路徑上的其他點；still = 站崗不移動；yaw_deg = 初始面向。
+func add_spawn(kind: String, pos: Vector3, path: Array = [], still := false, yaw_deg := 0.0) -> void:
+	spawns.append({"kind": kind, "pos": pos, "path": path, "still": still, "yaw": yaw_deg})
+
+
+## 室內用的點光源
+func lamp(pos: Vector3, energy := 1.4, radius := 11.0, color := Color(1.0, 0.86, 0.62)) -> void:
+	var l := OmniLight3D.new()
+	l.position = pos
+	l.light_color = color
+	l.light_energy = energy
+	l.omni_range = radius
+	_decor.add_child(l)
 
 
 # ================================================================ 基本積木
@@ -217,23 +273,53 @@ func stall(x: float, z: float, cloth: String, along_x := true) -> void:
 
 # ================================================================ 環境光影
 
+## 天候設定：晴朗 day、黃昏 dusk、沙塵 dust、陰天 overcast
+const SKIES := {
+	"day": {
+		"sun_rot": Vector3(-50, -34, 0), "sun_color": Color(1.0, 0.95, 0.84), "sun_energy": 0.95,
+		"top": Color(0.2, 0.38, 0.68), "horizon": Color(0.6, 0.69, 0.78),
+		"ambient": Color(0.72, 0.74, 0.78), "ambient_energy": 0.6,
+		"fog": Color(0.68, 0.7, 0.7), "fog_density": 0.003, "fog_sky": 0.0, "saturation": 0.95,
+	},
+	"dusk": {
+		"sun_rot": Vector3(-17, -62, 0), "sun_color": Color(1.0, 0.6, 0.34), "sun_energy": 1.0,
+		"top": Color(0.2, 0.2, 0.4), "horizon": Color(0.93, 0.52, 0.3),
+		"ambient": Color(0.64, 0.52, 0.56), "ambient_energy": 0.55,
+		"fog": Color(0.74, 0.47, 0.36), "fog_density": 0.006, "fog_sky": 0.0, "saturation": 1.0,
+	},
+	"dust": {
+		"sun_rot": Vector3(-42, 28, 0), "sun_color": Color(1.0, 0.8, 0.55), "sun_energy": 0.7,
+		"top": Color(0.52, 0.43, 0.3), "horizon": Color(0.78, 0.65, 0.44),
+		"ambient": Color(0.78, 0.68, 0.54), "ambient_energy": 0.6,
+		"fog": Color(0.74, 0.61, 0.42), "fog_density": 0.014, "fog_sky": 0.35, "saturation": 0.85,
+	},
+	"overcast": {
+		"sun_rot": Vector3(-62, 18, 0), "sun_color": Color(0.84, 0.87, 0.92), "sun_energy": 0.5,
+		"top": Color(0.4, 0.43, 0.47), "horizon": Color(0.62, 0.64, 0.66),
+		"ambient": Color(0.72, 0.75, 0.8), "ambient_energy": 0.78,
+		"fog": Color(0.58, 0.6, 0.62), "fog_density": 0.01, "fog_sky": 0.2, "saturation": 0.8,
+	},
+}
+
+
 func _environment(holder: Node3D) -> void:
+	var cfg: Dictionary = SKIES.get(sky_id, SKIES["day"])
 	var sun := DirectionalLight3D.new()
 	sun.name = "Sun"
-	sun.rotation_degrees = Vector3(-50, -34, 0)
-	sun.light_color = Color(1.0, 0.95, 0.84)
-	sun.light_energy = 0.95
+	sun.rotation_degrees = cfg["sun_rot"]
+	sun.light_color = cfg["sun_color"]
+	sun.light_energy = cfg["sun_energy"]
 	sun.shadow_enabled = true
 	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
 	sun.directional_shadow_max_distance = 75.0
 	holder.add_child(sun)
 
 	var sky_mat := ProceduralSkyMaterial.new()
-	sky_mat.sky_top_color = Color(0.2, 0.38, 0.68)
-	sky_mat.sky_horizon_color = Color(0.6, 0.69, 0.78)
+	sky_mat.sky_top_color = cfg["top"]
+	sky_mat.sky_horizon_color = cfg["horizon"]
 	sky_mat.sky_curve = 0.09
 	sky_mat.ground_bottom_color = Color(0.3, 0.26, 0.21)
-	sky_mat.ground_horizon_color = Color(0.6, 0.62, 0.62)
+	sky_mat.ground_horizon_color = cfg["horizon"]
 	var sky := Sky.new()
 	sky.sky_material = sky_mat
 
@@ -241,16 +327,16 @@ func _environment(holder: Node3D) -> void:
 	env.background_mode = Environment.BG_SKY
 	env.sky = sky
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	env.ambient_light_color = Color(0.72, 0.74, 0.78)
-	env.ambient_light_energy = 0.6
+	env.ambient_light_color = cfg["ambient"]
+	env.ambient_light_energy = cfg["ambient_energy"]
 	env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
 	env.tonemap_white = 1.6
 	env.fog_enabled = true
-	env.fog_light_color = Color(0.68, 0.7, 0.7)
-	env.fog_density = 0.003
-	env.fog_sky_affect = 0.0
+	env.fog_light_color = cfg["fog"]
+	env.fog_density = cfg["fog_density"]
+	env.fog_sky_affect = cfg["fog_sky"]
 	env.adjustment_enabled = true
-	env.adjustment_saturation = 0.95
+	env.adjustment_saturation = cfg["saturation"]
 	env.adjustment_contrast = 1.06
 	var we := WorldEnvironment.new()
 	we.name = "Environment"
@@ -267,9 +353,8 @@ func _ground() -> void:
 	box(Vector3(0, -0.03, -20), Vector3(60, 0.1, 19.4), Tex.mat("concrete"), "stone")
 
 
-func _perimeter() -> void:
-	# 外圍是一圈高低不一的建築外牆，內側牆面在 ±30
-	var mats := ["plaster_a", "plaster_b", "plaster_c", "plaster_a", "brick", "plaster_b"]
+## 外圍一圈高低不一的建築外牆，內側牆面在 ±30（玩家出不去）
+func perimeter(mats: Array) -> void:
 	var win := Tex.mat("window")
 	var wood := Tex.mat("wood_dark")
 	var idx := 0
@@ -277,7 +362,7 @@ func _perimeter() -> void:
 		var x := -30.0
 		while x < 30.0:
 			var seg := 12.0
-			var h := _rng.randf_range(6.4, 9.2)
+			var h := rng.randf_range(6.4, 9.2)
 			var m := Tex.mat(mats[idx % mats.size()])
 			idx += 1
 			var mid := x + seg * 0.5
@@ -299,9 +384,9 @@ func _perimeter() -> void:
 			box(center, size, m)
 			# 假窗與木百葉
 			for k in 3:
-				var off := -3.6 + k * 3.6 + _rng.randf_range(-0.3, 0.3)
-				var wy := 4.3 + _rng.randf_range(-0.2, 0.2)
-				var shutter := wood if _rng.randf() < 0.45 else win
+				var off := -3.6 + k * 3.6 + rng.randf_range(-0.3, 0.3)
+				var wy := 4.3 + rng.randf_range(-0.2, 0.2)
+				var shutter := wood if rng.randf() < 0.45 else win
 				match side:
 					0:
 						decor(Vector3(mid + off, wy, -29.98), Vector3(1.0, 1.4, 0.08), shutter, Vector3.ZERO, null, false)
@@ -315,7 +400,7 @@ func _perimeter() -> void:
 	# 四個角落補滿
 	for cx in [-30.9, 30.9]:
 		for cz in [-30.9, 30.9]:
-			box(Vector3(cx, 4.5, cz), Vector3(1.8, 9, 1.8), Tex.mat("plaster_a"))
+			box(Vector3(cx, 4.5, cz), Vector3(1.8, 9, 1.8), Tex.mat(mats[0]))
 
 
 func _dividers() -> void:
@@ -374,12 +459,7 @@ func _zone_warehouse() -> void:
 	box(Vector3(-27.4, 1.0, 1.0), Vector3(0.6, 2.0, 4.0), wood, "wood")                  # 貨架
 	box(Vector3(-17.0, 0.45, -4.6), Vector3(2.2, 0.9, 1.0), wood, "wood")                # 工作桌
 	barrel(-15.0, -5.0, "barrel_blue")
-	var lamp := OmniLight3D.new()
-	lamp.position = Vector3(-21, 3.7, 1)
-	lamp.light_color = Color(1.0, 0.86, 0.62)
-	lamp.light_energy = 1.4
-	lamp.omni_range = 11.0
-	_decor.add_child(lamp)
+	lamp(Vector3(-21, 3.7, 1))
 	# 倉庫外
 	crate(-26.5, 16.2, 1.3)
 	crate(-25.1, 16.4, 1.0, 0.0, 18.0)
@@ -414,11 +494,11 @@ func _zone_plaza() -> void:
 	sandbags(-2.0, 15.5, 3.2)
 	stall(-10.0, 13.0, "cloth_red")
 	stall(3.0, -6.5, "cloth_blue")
-	_truck(Vector3(3.5, 0, 11.0), 16.0)
+	truck(Vector3(3.5, 0, 11.0), 16.0)
 
 
 ## 軍用卡車（純積木），當作大型掩體
-func _truck(pos: Vector3, rot_y: float) -> void:
+func truck(pos: Vector3, rot_y: float) -> void:
 	var t := Node3D.new()
 	t.position = pos
 	t.rotation_degrees = Vector3(0, rot_y, 0)
@@ -503,11 +583,11 @@ func _zone_north_yard() -> void:
 	box(Vector3(-26, 3.5, -26), Vector3(8.6, 0.25, 8.6), Tex.mat("roof"), "metal")
 	box(Vector3(-28.8, 0.45, -28.0), Vector3(1.0, 0.9, 2.2), Tex.mat("wood_dark"), "wood")
 
-	_watchtower(Vector3(22, 0, -24))
+	watchtower(Vector3(22, 0, -24))
 
 
 ## 瞭望塔：狙擊手站在上面（玩家上不去）
-func _watchtower(pos: Vector3) -> void:
+func watchtower(pos: Vector3) -> void:
 	var wood := Tex.mat("wood_dark")
 	var deck_y := 4.1
 	for sx in [-1.5, 1.5]:
@@ -534,17 +614,16 @@ func _watchtower(pos: Vector3) -> void:
 
 # ================================================================ 遠景
 
-func _skyline() -> void:
-	# 牆外的遠方建築，純粹增加景深
-	var mats := ["plaster_a", "plaster_b", "plaster_c"]
+## 牆外的遠方建築，純粹增加景深
+func skyline(mats: Array) -> void:
 	for i in 22:
-		var ang := float(i) / 22.0 * TAU + _rng.randf_range(-0.08, 0.08)
-		var dist := _rng.randf_range(40.0, 52.0)
-		var h := _rng.randf_range(9.0, 17.0)
-		var w := _rng.randf_range(7.0, 13.0)
+		var ang := float(i) / 22.0 * TAU + rng.randf_range(-0.08, 0.08)
+		var dist := rng.randf_range(40.0, 52.0)
+		var h := rng.randf_range(9.0, 17.0)
+		var w := rng.randf_range(7.0, 13.0)
 		var m := Tex.mat(mats[i % mats.size()])
 		decor(Vector3(cos(ang) * dist, h * 0.5, sin(ang) * dist), Vector3(w, h, w), m,
-			Vector3(0, _rng.randf_range(0.0, 90.0), 0), null, false)
+			Vector3(0, rng.randf_range(0.0, 90.0), 0), null, false)
 	# 一座高塔當作地標
 	decor(Vector3(-38, 11, -40), Vector3(4, 22, 4), Tex.mat("plaster_b"), Vector3.ZERO, null, false)
 	decor(Vector3(-38, 23, -40), Vector3(5, 1.2, 5), Tex.mat("plaster_c"), Vector3.ZERO, null, false)

@@ -33,6 +33,10 @@ var touch_move := Vector2.ZERO
 var touch_crouch := false
 var crouching := false
 var damage_taken := 0
+## 移動速度倍率（飢餓時會降低）
+var speed_scale := 1.0
+## 掉出地圖時送回的位置
+var spawn_pos := Vector3(0, 1, 26)
 
 ## 後座力：target 是累積的目標偏移，current 會快速追上 target（單位：度；x 上跳、y 水平）
 var recoil_target := Vector2.ZERO
@@ -168,6 +172,7 @@ func _physics_process(delta: float) -> void:
 		speed = WALK_SPEED
 	if weapons.scoped:
 		speed *= 0.55
+	speed *= speed_scale
 
 	var wish := Basis(Vector3.UP, yaw) * Vector3(iv.x, 0.0, iv.y)
 	if wish.length() > 1.0:
@@ -203,7 +208,7 @@ func _physics_process(delta: float) -> void:
 
 	# 掉出地圖的保險
 	if global_position.y < -20.0:
-		global_position = Vector3(0, 1, 26)
+		global_position = spawn_pos + Vector3(0, 1, 0)
 		velocity = Vector3.ZERO
 
 

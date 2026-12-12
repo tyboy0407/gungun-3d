@@ -41,6 +41,10 @@ var label := ""
 var hp := 100.0
 var state: St = St.PATROL
 var player: Player
+## 戰役難度倍率（由 Game 在生成時設定）
+var hp_mult := 1.0
+var dmg_mult := 1.0
+var sigma_mult := 1.0
 
 var _cfg: Dictionary = {}
 var _nav: NavigationAgent3D
@@ -71,6 +75,7 @@ var _shot_t := 0.0
 var _strafe_t := 0.0
 var _strafe_dir := 0.0
 var _repath := 0.0
+var _nav_target := Vector3(INF, INF, INF)
 var _flinch := 0.0
 var _radar_t := 0.0
 var _anim_t := 0.0
@@ -86,7 +91,7 @@ func setup(p_kind: String, p_stationary: bool, points: Array[Vector3]) -> void:
 func _ready() -> void:
 	_cfg = KINDS[kind]
 	label = _cfg["label"]
-	hp = _cfg["hp"]
+	hp = float(_cfg["hp"]) * hp_mult
 	_speed = _cfg["speed"]
 	_sight = _cfg["sight"]
 	_pref = _cfg["pref"]
@@ -453,12 +458,14 @@ func _fire() -> void:
 	var target := player.global_position + Vector3(0, 0.75 if player.crouching else 1.15, 0)
 	var base := (target - eye).normalized()
 	var sigma: float = _cfg["sigma"]
+	sigma *= sigma_mult
 	sigma *= 1.0 + 0.9 * clampf(player.speed_ratio(), 0.0, 1.0)
 	if _moving:
 		sigma *= 1.5
 	if _flinch > 0.0:
 		sigma *= 1.7
 	var dmg: float = _cfg["dmg"]
+	dmg *= dmg_mult
 	var pellets: int = _cfg["pellets"]
 	var space := get_world_3d().direct_space_state
 	for i in pellets:
@@ -524,8 +531,11 @@ func _nav_move(target: Vector3, speed: float, delta: float) -> bool:
 		_stop(delta)
 		return false
 	_repath -= delta
-	if _repath <= 0.0:
+	# 定時重新尋路；目標換了（例如換下一個巡邏點）就立刻重算，
+	# 否則會拿舊目標判定「已抵達」而站在原地不走
+	if _repath <= 0.0 or target.distance_squared_to(_nav_target) > 2.25:
 		_repath = 0.35
+		_nav_target = target
 		_nav.target_position = target
 	if _nav.is_navigation_finished():
 		_stop(delta)

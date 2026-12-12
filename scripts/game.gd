@@ -1,18 +1,19 @@
 class_name Game
 extends Node3D
-## 主流程：建立玩家、依 EnemySpawns 底下的出生點部署敵人、管理 HUD／觸控介面、
-## 判定勝負、暫停與重新開始。
+## 一場戰鬥的主流程：依戰役設定（Campaign.battle_config()）建立地圖、玩家與守軍，
+## 管理 HUD／觸控介面，判定勝負後把結果交回戰役系統。
 ##
 ## 除錯參數（放在 -- 之後）：
 ##   --touch            在 PC 上強制使用觸控介面（滑鼠左鍵當作手指）
-##   --autotest=<資料夾> 自動跑一輪並把截圖存到該資料夾後結束
+##   --autotest=<資料夾> 直接執行這個場景時，自動跑一輪靶場關卡並把截圖存到該資料夾
 
 enum GS { MENU, PLAYING, PAUSED, WON, LOST }
 
 const SETTINGS_PATH := "user://settings.cfg"
-const WEB_FONT_PATH := "res://fonts/ui_font.otf"
 
 var state: GS = GS.MENU
+## 這場戰鬥的設定（邦國、地圖、敵人強度、飢餓造成的生命與速度懲罰）
+var cfg: Dictionary = {}
 var touch_mode := false
 var player: Player
 var hud: Hud
@@ -43,8 +44,10 @@ func _ready() -> void:
 		elif a.begins_with("--autotest="):
 			_autotest_dir = a.substr(11)
 	_load_settings()
+	cfg = Campaign.battle_config()
 
 	level = $Level
+	level.build(cfg["map"], cfg["sky"])
 	level.process_mode = Node.PROCESS_MODE_PAUSABLE
 	world = Node3D.new()
 	world.name = "World"
@@ -58,9 +61,13 @@ func _ready() -> void:
 	player = Player.new()
 	player.name = "Player"
 	world.add_child(player)
-	var ps: Marker3D = $PlayerSpawn
-	player.global_position = ps.global_position
-	player.yaw = ps.global_rotation.y
+	player.global_position = level.player_spawn
+	player.spawn_pos = level.player_spawn
+	player.yaw = level.player_yaw
+	# 飢餓的影響：生命上限與移動速度
+	player.max_hp = int(cfg["max_hp"])
+	player.hp = player.max_hp
+	player.speed_scale = float(cfg["speed"])
 	player.died.connect(_on_player_died)
 
 	_spawn_enemies()
@@ -78,32 +85,31 @@ func _ready() -> void:
 
 # ---------------------------------------------------------------- 建立
 
+## 依這場戰鬥的守軍人數，從地圖登記的出生點由前往後部署敵人
 func _spawn_enemies() -> void:
-	var spawns := get_node_or_null("EnemySpawns")
-	if spawns == null:
-		return
-	for n in spawns.get_children():
-		var marker := n as Marker3D
-		if marker == null:
+	var want := int(cfg["count"])
+	for s in level.spawns:
+		if enemies_total >= want:
+			break
+		var pos: Vector3 = s["pos"]
+		# 不要讓敵人一開場就貼在玩家旁邊
+		if pos.distance_to(level.player_spawn) < 14.0:
 			continue
-		var kind := "rifle"
-		var stationary := false
-		var sp := marker as EnemySpawn
-		if sp != null:
-			kind = sp.kind
-			stationary = sp.stationary
-		var points: Array[Vector3] = [marker.global_position]
-		for ch in marker.get_children():
-			var wp := ch as Marker3D
-			if wp != null:
-				points.append(wp.global_position)
+		var points: Array[Vector3] = [pos]
+		var path: Array = s["path"]
+		for p in path:
+			var wp: Vector3 = p
+			points.append(wp)
 		var e := Enemy.new()
-		e.name = "Enemy_" + String(marker.name)
-		e.setup(kind, stationary, points)
+		e.name = "Enemy_%d" % enemies_total
+		e.setup(s["kind"], s["still"], points)
+		e.hp_mult = float(cfg["hp_mult"])
+		e.dmg_mult = float(cfg["dmg_mult"])
+		e.sigma_mult = float(cfg["sigma_mult"])
 		e.player = player
 		world.add_child(e)
-		e.global_position = marker.global_position
-		e.rotation.y = marker.global_rotation.y
+		e.global_position = pos
+		e.rotation.y = deg_to_rad(float(s["yaw"]))
 		e.died.connect(_on_enemy_died)
 		enemies_total += 1
 	enemies_alive = enemies_total
@@ -116,7 +122,7 @@ func _build_ui() -> void:
 	_ui_root = Control.new()
 	_ui_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_ui_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_ui_root.theme = _make_theme()
+	_ui_root.theme = UiKit.make_theme()
 	layer.add_child(_ui_root)
 
 	hud = Hud.new()
@@ -133,26 +139,6 @@ func _build_ui() -> void:
 	_ui_root.add_child(touch)
 
 	hud.build_menu(_ui_root)
-
-
-## 介面字型。
-## 網頁版讀不到系統字型，所以部署流程會放一個裁切過的中文字型到 res://fonts/ui_font.otf；
-## 沒有那個檔案時（例如在本機直接執行）就用系統內建的中文字型。
-func _make_theme() -> Theme:
-	var t := Theme.new()
-	t.default_font_size = 20
-	if ResourceLoader.exists(WEB_FONT_PATH):
-		var bundled := load(WEB_FONT_PATH) as Font
-		if bundled != null:
-			t.default_font = bundled
-			return t
-	var f := SystemFont.new()
-	f.font_names = PackedStringArray([
-		"Microsoft JhengHei UI", "Microsoft JhengHei", "PingFang TC", "Noto Sans CJK TC",
-		"Noto Sans TC", "Heiti TC", "sans-serif"])
-	f.font_weight = 600
-	t.default_font = f
-	return t
 
 
 # ---------------------------------------------------------------- 輸入模式
@@ -176,15 +162,15 @@ func set_sensitivity(v: float, save := true) -> void:
 	player.mouse_sens = 0.0022 * sensitivity
 	touch.look_sens = 0.0052 * sensitivity
 	if save:
-		var cfg := ConfigFile.new()
-		cfg.set_value("input", "sensitivity", sensitivity)
-		cfg.save(SETTINGS_PATH)
+		var file := ConfigFile.new()
+		file.set_value("input", "sensitivity", sensitivity)
+		file.save(SETTINGS_PATH)
 
 
 func _load_settings() -> void:
-	var cfg := ConfigFile.new()
-	if cfg.load(SETTINGS_PATH) == OK:
-		sensitivity = float(cfg.get_value("input", "sensitivity", 1.0))
+	var file := ConfigFile.new()
+	if file.load(SETTINGS_PATH) == OK:
+		sensitivity = float(file.get_value("input", "sensitivity", 1.0))
 
 
 func _input(event: InputEvent) -> void:
@@ -207,7 +193,8 @@ func _unhandled_input(event: InputEvent) -> void:
 
 
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_APPLICATION_FOCUS_OUT and state == GS.PLAYING and _autotest_dir == "":
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT and state == GS.PLAYING and _autotest_dir == "" \
+			and not Campaign.has_node("CampaignTest"):
 		toggle_pause()
 
 
@@ -221,23 +208,8 @@ func start_game() -> void:
 	player.weapons.lock_fire(0.25)
 	if not touch_mode:
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
-	elif OS.has_feature("web"):
-		_enter_mobile_fullscreen()
-
-
-## 手機瀏覽器：按下開始時進入全螢幕並鎖定橫向（瀏覽器不支援時會被忽略，例如 iPhone 的 Safari）
-func _enter_mobile_fullscreen() -> void:
-	if DisplayServer.window_get_mode() != DisplayServer.WINDOW_MODE_FULLSCREEN:
-		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN)
-	JavaScriptBridge.eval("""
-		setTimeout(function () {
-			try {
-				if (screen.orientation && screen.orientation.lock) {
-					screen.orientation.lock('landscape').catch(function () {});
-				}
-			} catch (e) {}
-		}, 400);
-	""", true)
+	else:
+		UiKit.enter_mobile_fullscreen()
 
 
 func toggle_pause() -> void:
@@ -252,12 +224,31 @@ func toggle_pause() -> void:
 		start_game()
 
 
-func restart() -> void:
+func _leave() -> void:
 	touch.release_all()
 	InputSetup.release_all()
 	get_tree().paused = false
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+
+## 靶場測試用：重新載入這一關
+func restart() -> void:
+	_leave()
 	get_tree().reload_current_scene()
+
+
+## 回到世界地圖
+func to_map() -> void:
+	_leave()
+	get_tree().change_scene_to_file(Campaign.MAP_SCENE)
+
+
+## 暫停選單的「撤退」：沒有獎勵，已消耗的糧食與子彈不會退還
+func retreat() -> void:
+	if state != GS.PAUSED:
+		return
+	Campaign.retreat(player.weapons)
+	to_map()
 
 
 func _process(delta: float) -> void:
@@ -273,12 +264,14 @@ func _on_enemy_died(enemy: Enemy, headshot: bool) -> void:
 		hud.add_feed("爆頭擊殺  %s" % enemy.label, Hud.C_ACCENT)
 	else:
 		hud.add_feed("擊殺  %s" % enemy.label)
-	# 掉落補給
+	# 掉落補給：醫療包、彈藥，戰役中還有機會掉糧食
 	var roll := randf()
-	if roll < 0.3:
+	if roll < 0.24:
 		_drop("med", enemy.global_position)
-	elif roll < 0.75:
+	elif roll < 0.58:
 		_drop("ammo", enemy.global_position)
+	elif roll < 0.8 and Campaign.in_battle():
+		_drop("food", enemy.global_position)
 	if enemies_alive <= 0 and state == GS.PLAYING:
 		_finish(true)
 
@@ -288,8 +281,17 @@ func _drop(kind: String, pos: Vector3) -> void:
 	p.kind = kind
 	world.add_child(p)
 	p.global_position = pos + Vector3(0, 0.45, 0)
-	p.collected.connect(func(k: String) -> void:
-		hud.notify("+30 生命" if k == "med" else "彈藥補給"))
+	p.collected.connect(_on_pickup)
+
+
+func _on_pickup(kind: String) -> void:
+	match kind:
+		"med":
+			hud.notify("+30 生命")
+		"food":
+			hud.notify("撿到糧食　飽食度 +%d" % Campaign.FOOD_PICKUP)
+		_:
+			hud.notify("彈藥補給")
 
 
 func _on_player_died() -> void:
@@ -304,11 +306,18 @@ func _finish(win: bool) -> void:
 		player.god_mode = true
 	touch.release_all()
 	InputSetup.release_all()
+	# 立刻結算並存檔：勝利就佔領該邦國並領賞；戰死則整個戰役歸零
+	var result: Dictionary = {}
+	if not bool(cfg["debug"]):
+		if win:
+			result = Campaign.win_battle(kills, headshot_kills, player.weapons)
+		else:
+			result = Campaign.die()
 	await get_tree().create_timer(1.6).timeout
 	if not is_inside_tree():
 		return
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
-	hud.show_end(win)
+	hud.show_end(win, result)
 
 
 # ---------------------------------------------------------------- 自動測試（截圖）
@@ -509,11 +518,18 @@ func _autotest() -> void:
 	await _snap("60_combat")
 
 	# 用步槍掃射最近的敵人，確認命中與擊殺流程
+	# 只挑中間沒有牆或掩體擋住的敵人（巡邏中的敵人位置每次不同）
 	var nearest: Enemy = null
+	var space := get_world_3d().direct_space_state
 	for n in get_tree().get_nodes_in_group("enemies"):
 		var e2 := n as Enemy
+		var ray := PhysicsRayQueryParameters3D.create(player.cam.global_position,
+			e2.global_position + Vector3(0, 1.2, 0), 1)
+		if not space.intersect_ray(ray).is_empty():
+			continue
 		if nearest == null or e2.global_position.distance_to(player.global_position) < nearest.global_position.distance_to(player.global_position):
 			nearest = e2
+	print("[autotest] visible target: ", "none" if nearest == null else nearest.label)
 	if nearest != null:
 		for k in 40:
 			if not is_instance_valid(nearest) or nearest.state == Enemy.St.DEAD:

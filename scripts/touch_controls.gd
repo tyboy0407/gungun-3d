@@ -90,6 +90,9 @@ func _hit(b: Dictionary, p: Vector2) -> bool:
 func _usable(id: String) -> bool:
 	if id == "aim":
 		return player.weapons.current_data().scope_fov > 0.0
+	if id.length() == 2 and id.begins_with("w"):
+		# 還沒買的槍不顯示切換按鈕
+		return player.weapons.owned[int(id.substr(1))]
 	return true
 
 

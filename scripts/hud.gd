@@ -126,12 +126,23 @@ func _process(delta: float) -> void:
 		C_RED if ws.mags[ws.current] <= d.mag_size / 5 else C_MAIN)
 	_reserve.text = "/ ∞" if ws.reserves[ws.current] < 0 else "/ %d" % ws.reserves[ws.current]
 	_wname.text = d.display_name
+	# 武器列只列出已擁有的槍
+	var row := 0
 	for i in _slots.size():
+		_slots[i].visible = not touch_mode and ws.owned[i]
+		if not ws.owned[i]:
+			continue
 		_slots[i].text = "%s  [%d]" % [ws.data[i].display_name, i + 1]
 		_slots[i].add_theme_color_override("font_color", C_ACCENT if i == ws.current else C_DIM)
+		_slots[i].position.y = size.y * 0.5 - 70 + row * 32
+		row += 1
 	_enemies.text = "剩餘敵人  %d / %d" % [game.enemies_alive, game.enemies_total]
 	var secs := int(game.elapsed)
 	_time.text = "%02d:%02d" % [secs / 60, secs % 60]
+	# 飢餓造成懲罰時，在計時器旁提醒
+	if player.max_hp < 100:
+		_time.text += "　·　飢餓：生命上限 %d" % player.max_hp
+		_time.add_theme_color_override("font_color", C_ACCENT)
 
 	_hit_t = maxf(_hit_t - delta, 0.0)
 	_flash = maxf(_flash - delta * 1.8, 0.0)
@@ -394,8 +405,16 @@ func hide_menu() -> void:
 
 
 func show_start() -> void:
-	_menu_title.text = "GUNGUN 3D"
-	var lines := "任務：殲滅據點內的所有敵人\n\n"
+	var cfg := game.cfg
+	var debug: bool = cfg["debug"]
+	_menu_title.text = str(cfg["name"]) if debug else "進攻　%s" % cfg["name"]
+	_menu_title.add_theme_color_override("font_color", C_ACCENT)
+	var lines := "%s\n" % cfg["desc"]
+	if debug:
+		lines += "\n"
+	else:
+		lines += "目標：殲滅全部 %d 名守軍。戰死的話，整個戰役會從頭開始。\n" % game.enemies_total
+		lines += "你的狀態　%s\n\n" % cfg["hunger"]
 	if touch_mode:
 		lines += "左側搖桿：移動　　右側滑動：瞄準\n"
 		lines += "射擊鍵可按住拖曳壓槍　　下方按鈕：切換槍枝\n"
@@ -406,16 +425,21 @@ func show_start() -> void:
 		lines += "Ctrl 蹲下（更準）　　Shift 靜步　　Esc 暫停"
 	_menu_body.text = lines
 	_clear_buttons()
-	_button("開始任務", game.start_game)
+	_button("開始戰鬥", game.start_game)
 	_menu.visible = true
 
 
 func show_pause() -> void:
 	_menu_title.text = "暫停"
-	_menu_body.text = ""
+	_menu_title.add_theme_color_override("font_color", C_ACCENT)
 	_clear_buttons()
 	_button("繼續", game.toggle_pause)
-	_button("重新開始", game.restart)
+	if bool(game.cfg["debug"]):
+		_menu_body.text = ""
+		_button("重新開始", game.restart)
+	else:
+		_menu_body.text = "撤退會回到世界地圖：沒有獎勵，已消耗的糧食與子彈不會退還。"
+		_button("撤退", game.retreat)
 	# 靈敏度滑桿
 	var row := HBoxContainer.new()
 	row.alignment = BoxContainer.ALIGNMENT_CENTER
@@ -440,8 +464,8 @@ func show_pause() -> void:
 	_menu.visible = true
 
 
-func show_end(win: bool) -> void:
-	_menu_title.text = "任務完成" if win else "任務失敗"
+## 結算畫面。result 是戰役系統回傳的結算明細（靶場測試時是空的）。
+func show_end(win: bool, result: Dictionary = {}) -> void:
 	_menu_title.add_theme_color_override("font_color", C_ACCENT if win else C_RED)
 	var ws := player.weapons
 	var acc := 0.0
@@ -450,7 +474,24 @@ func show_end(win: bool) -> void:
 	var secs := int(game.elapsed)
 	var body := "擊殺 %d / %d　　爆頭擊殺 %d\n" % [game.kills, game.enemies_total, game.headshot_kills]
 	body += "命中率 %.0f%%　　用時 %02d:%02d　　剩餘生命 %d" % [acc, secs / 60, secs % 60, player.hp]
-	_menu_body.text = body
 	_clear_buttons()
-	_button("再玩一次", game.restart)
+	if result.is_empty():
+		_menu_title.text = "任務完成" if win else "任務失敗"
+		_button("再玩一次", game.restart)
+	elif win:
+		_menu_title.text = "已佔領　%s" % result["name"]
+		body += "\n\n佔領獎勵 %d　＋　擊殺 %d　＋　爆頭 %d　＝　金幣 +%d" % [
+			result["base"], result["kill_bonus"], result["head_bonus"], result["total"]]
+		body += "\n繳獲糧食：飽食度 +%d（目前 %d）　　持有金幣 %d" % [
+			result["loot"], result["satiety"], result["gold"]]
+		if bool(result["victory"]):
+			body += "\n\n最後一座糧倉也落入灰穗邦手中。"
+		_button("返回世界地圖", game.to_map)
+	else:
+		_menu_title.text = "你戰死了"
+		body += "\n\n你倒在 %s。這次戰役佔領了 %d 個邦國、擊殺 %d 人。" % [
+			result["name"], result["conquered"], int(result["kills"]) + game.kills]
+		body += "\n灰穗邦失去了最後的傭兵——金幣、槍枝與領土全部歸零。"
+		_button("重新開始戰役", game.to_map)
+	_menu_body.text = body
 	_menu.visible = true

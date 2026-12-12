@@ -242,6 +242,60 @@ static func mat(name: String) -> StandardMaterial3D:
 			m.albedo_color = Color(0.12, 0.22, 0.24)
 			m.roughness = 0.08
 			m.metallic = 0.4
+		# ---- 廢墟城鎮 / 農莊用 ----
+		"asphalt":
+			m.albedo_texture = _texture("sand", Color(0.25, 0.25, 0.26))
+			tri = 0.3
+		"plaster_d":
+			m.albedo_texture = _texture("plaster", Color(0.56, 0.55, 0.52))
+			tri = 0.22
+		"plaster_e":
+			m.albedo_texture = _texture("plaster", Color(0.5, 0.42, 0.36))
+			tri = 0.22
+		"grass_dry":
+			m.albedo_texture = _texture("sand", Color(0.52, 0.47, 0.27))
+			tri = 0.18
+		"dirt":
+			m.albedo_texture = _texture("sand", Color(0.45, 0.35, 0.24))
+			tri = 0.2
+		"wheat":
+			m.albedo_texture = _texture("plaster", Color(0.74, 0.6, 0.26))
+			tri = 0.6
+			m.roughness = 1.0
+		"hay":
+			m.albedo_texture = _texture("plaster", Color(0.78, 0.63, 0.3))
+			tri = 0.7
+			m.roughness = 1.0
+		"sack":
+			m.albedo_texture = _texture("sandbag", Color(0.74, 0.69, 0.55))
+			tri = 0.9
+		"barn_red":
+			m.albedo_texture = _texture("planks", Color(0.52, 0.2, 0.15))
+			tri = 0.4
+		"rust":
+			m.albedo_texture = _texture("corrug", Color(0.44, 0.28, 0.18))
+			tri = 0.5
+			m.roughness = 0.8
+		"silo":
+			m.albedo_texture = _texture("corrug", Color(0.6, 0.62, 0.62))
+			tri = 0.6
+			m.roughness = 0.55
+			m.metallic = 0.3
+		"car_a":
+			m.albedo_color = Color(0.42, 0.2, 0.15)
+			m.metallic = 0.35
+			m.roughness = 0.6
+		"car_b":
+			m.albedo_color = Color(0.24, 0.31, 0.36)
+			m.metallic = 0.35
+			m.roughness = 0.6
+		"car_c":
+			m.albedo_color = Color(0.5, 0.47, 0.4)
+			m.metallic = 0.35
+			m.roughness = 0.6
+		"tree_dead":
+			m.albedo_color = Color(0.2, 0.16, 0.12)
+			m.roughness = 1.0
 		_:
 			m.albedo_color = Color(0.6, 0.6, 0.6)
 	if m.albedo_texture != null:

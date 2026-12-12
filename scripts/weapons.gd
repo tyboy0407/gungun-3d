@@ -15,6 +15,8 @@ var player: Player
 var data: Array[WeaponData] = []
 var mags: Array[int] = []
 var reserves: Array[int] = []
+## 這場戰鬥能不能用這把槍（戰役中要先在軍械庫買）
+var owned: Array[bool] = []
 var current := 1
 var state: St = St.SWITCH_IN
 var scoped := false
@@ -48,14 +50,25 @@ var _flash_t := 0.0
 
 
 func _ready() -> void:
-	data = WeaponData.all()
+	data = Campaign.weapon_list(Campaign.in_battle())
 	_vm = Node3D.new()
 	_vm.name = "ViewModel"
 	_vm.scale = Vector3.ONE * VM_SCALE
 	add_child(_vm)
 	for d in data:
-		mags.append(d.mag_size)
-		reserves.append(d.reserve)
+		var has := Campaign.battle_owns(d.id)
+		owned.append(has)
+		var total := Campaign.ammo_for(d)
+		if total < 0:
+			mags.append(d.mag_size)
+			reserves.append(-1)
+		elif has:
+			var loaded := mini(d.mag_size, total)
+			mags.append(loaded)
+			reserves.append(total - loaded)
+		else:
+			mags.append(0)
+			reserves.append(0)
 		var m := GunBuilder.build(d.id, true)
 		m.visible = false
 		_vm.add_child(m)
@@ -77,6 +90,7 @@ func _ready() -> void:
 	_light.position = Vector3(0.1, -0.05, -0.6)
 	add_child(_light)
 
+	current = 1 if owned[1] else 0
 	_begin_draw()
 
 
@@ -108,9 +122,19 @@ func _unhandled_input(event: InputEvent) -> void:
 			switch_to(i)
 			return
 	if event.is_action_pressed("weapon_next"):
-		switch_to((_target_index() + 1) % data.size())
+		_cycle(1)
 	elif event.is_action_pressed("weapon_prev"):
-		switch_to((_target_index() + data.size() - 1) % data.size())
+		_cycle(-1)
+
+
+## 滾輪切槍：跳過還沒買的槍
+func _cycle(step: int) -> void:
+	var i := _target_index()
+	for _k in data.size():
+		i = (i + step + data.size()) % data.size()
+		if owned[i]:
+			switch_to(i)
+			return
 
 
 func _target_index() -> int:
@@ -118,7 +142,7 @@ func _target_index() -> int:
 
 
 func switch_to(i: int) -> void:
-	if i < 0 or i >= data.size():
+	if i < 0 or i >= data.size() or not owned[i]:
 		return
 	if i == _target_index():
 		return
@@ -191,7 +215,7 @@ func add_ammo() -> bool:
 	var any := false
 	for i in data.size():
 		var d := data[i]
-		if d.reserve < 0:
+		if d.reserve < 0 or not owned[i]:
 			continue
 		if reserves[i] < d.reserve_max:
 			reserves[i] = mini(reserves[i] + d.mag_size, d.reserve_max)
