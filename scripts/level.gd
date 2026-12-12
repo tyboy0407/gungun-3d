@@ -1,10 +1,12 @@
 @tool
 class_name Level
 extends Node3D
-## 關卡產生器：八張原創地圖全部以程式產生幾何體。
+## 關卡產生器：十張原創地圖全部以程式產生幾何體。
 ##   desert 沙漠據點（這個檔案）、town 廢墟城鎮（level_town.gd）、farm 農莊糧倉（level_farm.gd）、
 ##   port 貨櫃港口（level_port.gd）、forest 枯林營地（level_forest.gd）、quarry 採石礦場（level_quarry.gd）、
 ##   factory 廢棄工廠（level_factory.gd）、base 軍事基地（level_base.gd）
+## 兩張大型地圖（大國的戰場，可活動範圍約 ±56，面積是一般地圖的三倍多）：
+##   city 廢墟都市（level_city.gd）、fortress 山城要塞（level_fortress.gd）
 ## 每張地圖都能配任何天候（SKIES），包含夜晚：夜晚時 night_light() 登記的燈才會亮。
 ## 這是 @tool 腳本，在 Godot 編輯器開啟 main.tscn 時會依 preview_map 顯示地圖。
 ##
@@ -17,7 +19,7 @@ extends Node3D
 ##   中區 (z -10~18)  ：西側倉庫、中央廣場、東側高台
 ##   北區 (z -30~-10) ：貨櫃場、瞭望塔、警衛室
 
-@export_enum("desert", "town", "farm", "port", "forest", "quarry", "factory", "base") var preview_map := "desert"
+@export_enum("desert", "town", "farm", "port", "forest", "quarry", "factory", "base", "city", "fortress") var preview_map := "desert"
 @export_enum("day", "dusk", "dust", "overcast", "night", "night_fog") var preview_sky := "day"
 
 var map_id := "desert"
@@ -29,6 +31,10 @@ var spawns: Array[Dictionary] = []
 ## 場景裡亮著的燈：{pos, radius}。夜晚時玩家站在燈光下會比較容易被看到。
 var lights: Array[Dictionary] = []
 var nav_region: NavigationRegion3D
+## 可活動範圍的一半（外牆內側的座標）：一般地圖 30，大型地圖 56
+var half := 30.0
+## 大型地圖用：小東西超過這個距離就不畫（0 = 不啟用），省下遠處看不清楚的繪製量
+var far_cull := 0.0
 var rng := RandomNumberGenerator.new()
 var _geo: Node3D
 var _decor: Node3D
@@ -51,6 +57,11 @@ func build(p_map := "desert", p_sky := "day") -> void:
 	lights.clear()
 	player_spawn = Vector3(0, 0.1, 26)
 	player_yaw = 0.0
+	half = 30.0
+	far_cull = 0.0
+	if map_id == "city" or map_id == "fortress":
+		half = 56.0
+		far_cull = 70.0
 	var holder := Node3D.new()
 	holder.name = "Generated"
 	add_child(holder)
@@ -78,6 +89,10 @@ func build(p_map := "desert", p_sky := "day") -> void:
 			LevelFactory.build(self)
 		"base":
 			LevelBase.build(self)
+		"city":
+			LevelCity.build(self)
+		"fortress":
+			LevelFortress.build(self)
 		_:
 			_build_desert()
 	if not Engine.is_editor_hint():
@@ -198,6 +213,8 @@ func box(center: Vector3, size: Vector3, m: Material, surf := "stone", rot_deg :
 	sh.size = size
 	cs.shape = sh
 	body.add_child(cs)
+	if far_cull > 0.0 and maxf(size.x, maxf(size.y, size.z)) < 1.7:
+		mi.visibility_range_end = far_cull + 20.0
 	if parent == null:
 		_geo.add_child(body)
 	else:
@@ -217,6 +234,8 @@ func decor(center: Vector3, size: Vector3, m: Material, rot_deg := Vector3.ZERO,
 	mi.rotation_degrees = rot_deg
 	if not shadow:
 		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	if far_cull > 0.0 and maxf(size.x, maxf(size.y, size.z)) < 3.0:
+		mi.visibility_range_end = far_cull
 	if parent == null:
 		_decor.add_child(mi)
 	else:
@@ -339,9 +358,10 @@ func stall(x: float, z: float, cloth: String, along_x := true) -> void:
 	decor(Vector3(x, 2.42, z), top, Tex.mat(cloth), tilt)
 
 
-## 整片地面
+## 整片地面（比可活動範圍大一圈）
 func ground(mat_name: String, surf := "sand") -> void:
-	box(Vector3(0, -0.5, 0), Vector3(96, 1, 96), Tex.mat(mat_name), surf)
+	var s := half * 2.0 + 36.0
+	box(Vector3(0, -0.5, 0), Vector3(s, 1, s), Tex.mat(mat_name), surf)
 
 
 ## 地面上的一塊鋪面（道路、水泥地……），頂面比地面高 2 公分
@@ -349,16 +369,16 @@ func patch(x0: float, x1: float, z0: float, z1: float, mat_name: String, surf :=
 	box(Vector3((x0 + x1) * 0.5, -0.03, (z0 + z1) * 0.5), Vector3(x1 - x0, 0.1, z1 - z0), Tex.mat(mat_name), surf)
 
 
-## 外圍一圈高低不一的牆（岩壁、土堤、圍牆），內側牆面在 ±30
+## 外圍一圈高低不一的牆（岩壁、土堤、圍牆），內側牆面在 ±half
 func border(mat_name: String, h_min: float, h_max: float, surf := "stone", seg := 10.0) -> void:
 	var m := Tex.mat(mat_name)
 	for side in 4:
-		var a := -32.0
-		while a < 32.0:
+		var a := -half - 2.0
+		while a < half + 2.0:
 			var h := rng.randf_range(h_min, h_max)
 			var t := rng.randf_range(2.0, 3.4)
 			var mid := a + seg * 0.5
-			var off := 30.0 + t * 0.5
+			var off := half + t * 0.5
 			match side:
 				0:
 					box(Vector3(mid, h * 0.5, -off), Vector3(seg, h, t), m, surf)
@@ -465,7 +485,7 @@ func _environment(holder: Node3D) -> void:
 	sun.light_energy = cfg["sun_energy"]
 	sun.shadow_enabled = true
 	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
-	sun.directional_shadow_max_distance = 75.0
+	sun.directional_shadow_max_distance = 75.0 if half <= 30.0 else 95.0
 	holder.add_child(sun)
 
 	var sky_mat := ProceduralSkyMaterial.new()

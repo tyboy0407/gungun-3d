@@ -11,6 +11,8 @@ extends Node
 ##   食物                            → FOODS
 ##   繃帶、敵人掉落機率              → BANDAGE_* / DROP_*
 ##   治療、手電筒的價格              → HEAL_PRICE / LIGHT_PRICE
+##   投擲物的價格與攜帶上限          → GRENADE_PRICES / GRENADE_MAX（威力在 grenade.gd 的 KINDS）
+##   直升機突襲的機率與人數          → RAID_CHANCE / RAID_MIN / RAID_MAX
 ##   飢餓的懲罰                      → hunger_info()
 
 signal changed
@@ -37,6 +39,13 @@ const MAX_HP := 100
 const HEAL_PRICE := 1.2
 ## 手電筒：每把槍各買一個，裝上後在戰場按 F 開關
 const LIGHT_PRICE := 80
+## 投擲物：三種加起來最多帶 GRENADE_MAX 個，在補給站補充。退回可以拿回一半的錢。
+const GRENADE_MAX := 3
+const GRENADE_PRICES := {"frag": 35, "flash": 25, "smoke": 20}
+## 突襲事件：每場戰鬥有這個機率，打到一半會有直升機垂降 RAID_MIN ~ RAID_MAX 名敵人
+const RAID_CHANCE := 0.1
+const RAID_MIN := 5
+const RAID_MAX := 10
 ## 夜晚時，各種白天天候對應的夜間天候
 const NIGHT_SKY := {"day": "night", "dusk": "night", "dust": "night_fog", "overcast": "night_fog"}
 
@@ -52,7 +61,7 @@ const INTRO := [
 ]
 
 const HOME := {
-	"id": "home", "name": "灰穗邦", "title": "你的雇主", "pos": Vector2(0.5, 0.92),
+	"id": "home", "name": "灰穗邦", "title": "你的雇主", "pos": Vector2(0.5, 0.94),
 	"desc": "瀕臨亡國的小邦。這裡有願意賒帳給你的軍械庫，和一座快要見底的補給站。每一次出征都從這裡出發。",
 }
 
@@ -60,76 +69,90 @@ const HOME := {
 ## march：出征消耗的飽食度。loot：攻下後繳獲的糧食（飽食度）。count：守軍人數。
 const NATIONS: Array[Dictionary] = [
 	{
-		"id": "sandwell", "name": "砂井寨", "title": "水井軍閥", "pos": Vector2(0.27, 0.77),
+		"id": "sandwell", "name": "砂井寨", "title": "水井軍閥", "pos": Vector2(0.27, 0.81),
 		"adj": ["home", "blackrye", "saltridge", "mistport"],
 		"map": "desert", "sky": "day", "tier": 1, "count": 6, "reward": 150, "march": 20, "loot": 10,
 		"desc": "占據沙漠裡唯一一口深水井的軍閥據點。守軍不多，但他們靠賣水養了一批槍手。",
 	},
 	{
-		"id": "rusttown", "name": "鏽鎮", "title": "拾荒幫派", "pos": Vector2(0.73, 0.77),
+		"id": "rusttown", "name": "鏽鎮", "title": "拾荒幫派", "pos": Vector2(0.73, 0.81),
 		"adj": ["home", "blackrye", "ironrail", "deadwood"],
 		"map": "town", "sky": "dust", "tier": 1, "count": 7, "reward": 160, "march": 20, "loot": 10,
 		"desc": "在舊時代城鎮廢墟裡拾荒維生的幫派。巷弄狹窄，轉角就是槍口。",
 	},
 	{
-		"id": "blackrye", "name": "黑麥莊", "title": "抗病農莊", "pos": Vector2(0.5, 0.6),
+		"id": "blackrye", "name": "黑麥莊", "title": "抗病農莊", "pos": Vector2(0.5, 0.68),
 		"adj": ["sandwell", "rusttown", "saltridge", "ironrail", "stackcity"],
 		"map": "farm", "sky": "day", "tier": 2, "count": 9, "reward": 260, "march": 22, "loot": 30,
 		"desc": "少數還種得出抗病黑麥的農莊。攻下它，灰穗邦這個冬天就不會餓死人。",
 	},
 	{
-		"id": "saltridge", "name": "鹽脊堡", "title": "鹽路要塞", "pos": Vector2(0.28, 0.42),
+		"id": "saltridge", "name": "鹽脊堡", "title": "鹽路要塞", "pos": Vector2(0.28, 0.52),
 		"adj": ["sandwell", "blackrye", "mistport", "stonegorge", "stackcity"],
 		"map": "desert", "sky": "dusk", "tier": 2, "count": 10, "reward": 280, "march": 24, "loot": 12,
 		"desc": "控制鹽礦商路的沙漠要塞。工事與砂井寨相仿，但守軍更多，瞭望塔上還有狙擊手。",
 	},
 	{
-		"id": "ironrail", "name": "鐵軌市", "title": "鐵路城邦", "pos": Vector2(0.72, 0.42),
+		"id": "ironrail", "name": "鐵軌市", "title": "鐵路城邦", "pos": Vector2(0.72, 0.52),
 		"adj": ["rusttown", "blackrye", "deadwood", "ironveil", "stackcity"],
 		"map": "town", "sky": "overcast", "tier": 3, "count": 12, "reward": 380, "march": 26, "loot": 12,
 		"desc": "圍繞舊鐵路調車場建起的城邦，擁有這一帶最精良的武裝，屋頂和街口都有人盯著。",
 	},
 	{
-		"id": "granary", "name": "穀倉王都", "title": "穀王的首都", "pos": Vector2(0.5, 0.07),
-		"adj": ["stonegorge", "stackcity", "ironveil"],
+		"id": "granary", "name": "穀倉王都", "title": "穀王的首都", "pos": Vector2(0.5, 0.05),
+		"adj": ["ashfall", "eyrie"],
 		"map": "farm", "sky": "dusk", "tier": 4, "count": 14, "reward": 600, "march": 28, "loot": 40,
-		"desc": "凋零之後唯一仍有滿倉存糧的地方，由自封的「穀王」統治。它被三個附庸邦國圍在中間，得先打穿其中一個。",
+		"desc": "凋零之後唯一仍有滿倉存糧的地方，由自封的「穀王」統治。通往王都的路只有兩條，各由一個大國把守，得先打穿其中一個。",
 	},
 	{
-		"id": "mistport", "name": "霧港", "title": "走私港口", "pos": Vector2(0.07, 0.57),
+		"id": "mistport", "name": "霧港", "title": "走私港口", "pos": Vector2(0.07, 0.64),
 		"adj": ["sandwell", "saltridge", "stonegorge"],
 		"map": "port", "sky": "overcast", "tier": 2, "count": 9, "reward": 270, "march": 22, "loot": 14,
 		"desc": "停著一艘再也開不走的貨輪的舊碼頭。走私客把貨櫃疊成迷宮，轉個彎就看不到天。",
 	},
 	{
-		"id": "deadwood", "name": "枯木營", "title": "伐木匪幫", "pos": Vector2(0.93, 0.57),
+		"id": "deadwood", "name": "枯木營", "title": "伐木匪幫", "pos": Vector2(0.93, 0.64),
 		"adj": ["rusttown", "ironrail", "ironveil"],
 		"map": "forest", "sky": "dusk", "tier": 2, "count": 10, "reward": 290, "march": 24, "loot": 16,
 		"desc": "黑穗病連樹林都沒放過。匪幫在枯死的林子裡紮營，靠賣柴火和打劫過路的人過活。",
 	},
 	{
-		"id": "stonegorge", "name": "石喉礦場", "title": "礦工公社", "pos": Vector2(0.08, 0.24),
-		"adj": ["mistport", "saltridge", "granary"],
+		"id": "stonegorge", "name": "石喉礦場", "title": "礦工公社", "pos": Vector2(0.08, 0.37),
+		"adj": ["mistport", "saltridge", "ashfall"],
 		"map": "quarry", "sky": "dust", "tier": 3, "count": 12, "reward": 400, "march": 26, "loot": 12,
 		"desc": "替穀王開採石料的露天礦場。礦工們占著高處的岩台，底下的人一抬頭就是槍口。",
 	},
 	{
-		"id": "stackcity", "name": "煙囪城", "title": "工廠城邦", "pos": Vector2(0.5, 0.27),
-		"adj": ["blackrye", "saltridge", "ironrail", "granary"],
+		"id": "stackcity", "name": "煙囪城", "title": "工廠城邦", "pos": Vector2(0.5, 0.39),
+		"adj": ["blackrye", "saltridge", "ironrail", "ashfall", "eyrie"],
 		"map": "factory", "sky": "overcast", "tier": 3, "count": 13, "reward": 430, "march": 26, "loot": 14,
 		"desc": "還在冒煙的最後一座工廠，替穀王造槍造彈。廠房裡到處是機器和死角，適合打近戰。",
 	},
 	{
-		"id": "ironveil", "name": "鐵幕營", "title": "舊軍殘部", "pos": Vector2(0.92, 0.24),
-		"adj": ["deadwood", "ironrail", "granary"],
+		"id": "ironveil", "name": "鐵幕營", "title": "舊軍殘部", "pos": Vector2(0.92, 0.37),
+		"adj": ["deadwood", "ironrail", "eyrie"],
 		"map": "base", "sky": "day", "tier": 4, "count": 14, "reward": 520, "march": 28, "loot": 18,
 		"desc": "舊時代正規軍的殘部，守著一座還算完整的軍事基地：機堡、碉堡、哨塔一應俱全。",
+	},
+	# ---- 兩個大國：地圖比其他邦國大得多，守軍 25~40 人，擋在穀倉王都前面 ----
+	{
+		"id": "ashfall", "name": "灰燼都", "title": "焦土大國", "pos": Vector2(0.3, 0.2), "big": true,
+		"adj": ["stonegorge", "stackcity", "eyrie", "granary"],
+		"map": "city", "sky": "overcast", "tier": 3, "count": 30, "reward": 900, "march": 30, "loot": 24,
+		"desc": "舊時代的大都會，被戰火燒成一片廢墟。穀王的主力軍團駐紮在這裡：大街、廣場、每一棟殘樓的窗口和屋頂都有人。地圖很大，帶足子彈和投擲物再來。",
+	},
+	{
+		"id": "eyrie", "name": "鷹巢堡", "title": "山城大國", "pos": Vector2(0.7, 0.2), "big": true,
+		"adj": ["stackcity", "ironveil", "ashfall", "granary"],
+		"map": "fortress", "sky": "day", "tier": 3, "count": 36, "reward": 1050, "march": 30, "loot": 26,
+		"desc": "依山而建的層層要塞，是整片荒原上最難攻下的地方。城牆一層比一層高，守軍居高臨下；只能沿著坡道一層一層打上去，直到最頂端的主堡。",
 	},
 ]
 
 const MAP_NAMES := {
 	"desert": "沙漠據點", "town": "廢墟城鎮", "farm": "農莊糧倉", "port": "貨櫃港口",
 	"forest": "枯林營地", "quarry": "採石礦場", "factory": "廢棄工廠", "base": "軍事基地",
+	"city": "廢墟都市（大型）", "fortress": "山城要塞（大型）",
 }
 const SKY_NAMES := {
 	"day": "晴朗", "dusk": "黃昏", "dust": "沙塵", "overcast": "陰天", "night": "夜晚", "night_fog": "霧夜",
@@ -184,6 +207,8 @@ var hp := MAX_HP
 var clock := 0
 ## 裝了手電筒的槍：{槍的 id: true}
 var lights: Dictionary = {}
+## 身上的投擲物 {"frag": 數量, "flash": 數量, "smoke": 數量}，加起來最多 GRENADE_MAX
+var grenades: Dictionary = {}
 var food_bought := 0
 var kills_total := 0
 ## 跨戰役保留的紀錄
@@ -195,6 +220,10 @@ var battle: Dictionary = {}
 ## 直接執行戰鬥場景（靶場測試）時用的地圖與天候，可用 -- --map=port --sky=night 指定
 var debug_map := "desert"
 var debug_sky := "day"
+## 測試用：強制每場戰鬥都發生（true）或都不發生（false）突襲；null 代表照機率。-- --raid / --no-raid
+var force_raid: Variant = null
+## 測試用：靶場關卡的守軍人數。-- --count=30
+var debug_count := 10
 
 
 func _ready() -> void:
@@ -205,6 +234,12 @@ func _ready() -> void:
 			debug_map = a.substr(6)
 		elif a.begins_with("--sky="):
 			debug_sky = a.substr(6)
+		elif a.begins_with("--count="):
+			debug_count = maxi(int(a.substr(8)), 1)
+		elif a == "--raid":
+			force_raid = true
+		elif a == "--no-raid":
+			force_raid = false
 		if a.begins_with("--campaign-test="):
 			var t := CampaignTest.new()
 			t.name = "CampaignTest"
@@ -258,6 +293,30 @@ func has_light(weapon_id: String) -> bool:
 	if not in_battle():
 		return true
 	return bool(lights.get(weapon_id, false))
+
+
+func grenade_count(kind: String) -> int:
+	return int(grenades.get(kind, 0))
+
+
+func grenade_total() -> int:
+	var total := 0
+	for k in Grenade.ORDER:
+		total += grenade_count(k)
+	return total
+
+
+## 退回一個投擲物能拿回的金幣（半價）
+func grenade_refund(kind: String) -> int:
+	return int(GRENADE_PRICES.get(kind, 0)) / 2
+
+
+## 這一場會不會發生突襲，以及垂降的人數（0 = 不會）
+func _roll_raid() -> int:
+	var hit := randf() < RAID_CHANCE
+	if force_raid != null:
+		hit = bool(force_raid)
+	return randi_range(RAID_MIN, RAID_MAX) if hit else 0
 
 
 ## 補給站治療：金幣不夠補滿時，能補多少算多少。回傳 {"hp": 回復量, "cost": 花費}
@@ -373,6 +432,7 @@ func new_run() -> void:
 	hp = MAX_HP
 	clock = 0
 	lights = {}
+	grenades = {}
 	food_bought = 0
 	kills_total = 0
 	battle = {}
@@ -394,6 +454,7 @@ func begin_battle(id: String) -> bool:
 		"map": n["map"], "sky": battle_sky(id), "night": night, "count": n["count"],
 		"hp_mult": tier["hp"], "dmg_mult": tier["dmg"], "sigma_mult": tier["sigma"],
 		"bandage_chance": tier["bandage"], "bandages": bandages,
+		"grenades": grenades.duplicate(), "raid": _roll_raid(), "big": bool(n.get("big", false)),
 		# 生命值從上一場帶過來，不會回滿；飢餓時還會被生命上限壓低
 		"max_hp": hunger["hp"], "hp": clampi(hp, 1, int(hunger["hp"])),
 		"speed": hunger["speed"], "hunger": hunger_text(hunger),
@@ -411,11 +472,18 @@ func battle_config() -> Dictionary:
 		return battle
 	return {
 		"debug": true, "nation": "", "name": "靶場測試", "title": "", "desc": "殲滅據點內的所有敵人",
-		"map": debug_map, "sky": debug_sky, "night": debug_sky.begins_with("night"), "count": 10,
+		"map": debug_map, "sky": debug_sky, "night": debug_sky.begins_with("night"), "count": debug_count,
 		"hp_mult": 1.0, "dmg_mult": 1.0, "sigma_mult": 1.0,
 		"bandage_chance": 0.4, "bandages": 2,
+		"grenades": {"frag": 1, "flash": 1, "smoke": 1}, "raid": _debug_raid(),
+		"big": debug_map == "city" or debug_map == "fortress",
 		"max_hp": 100, "hp": 100, "speed": 1.0, "hunger": "",
 	}
+
+
+## 靶場測試：只有加了 --raid 才會有突襲（人數固定，方便測試）
+func _debug_raid() -> int:
+	return 6 if force_raid != null and bool(force_raid) else 0
 
 
 func in_battle() -> bool:
@@ -427,6 +495,9 @@ func store_ammo(ws: WeaponSystem) -> void:
 	if not in_battle():
 		return
 	bandages = clampi(ws.player.bandages, 0, BANDAGE_MAX)
+	grenades = {}
+	for k in Grenade.ORDER:
+		grenades[k] = maxi(ws.player.grenade_count(k), 0)
 	# 生命：這一場受的傷（或包紮補回來的）會帶回去。飢餓造成的生命上限只是暫時的，不會永久扣血。
 	hp = clampi(hp + ws.player.hp - int(battle.get("hp", ws.player.hp)), 1, MAX_HP)
 	for i in ws.data.size():
@@ -496,6 +567,7 @@ func die() -> Dictionary:
 	ammo = {}
 	upgrades = {}
 	lights = {}
+	grenades = {}
 	bandages = 0
 	hp = MAX_HP
 	clock = 0
@@ -574,6 +646,29 @@ func buy_bandage() -> bool:
 	return true
 
 
+## 買一個投擲物：三種加起來最多 GRENADE_MAX 個
+func buy_grenade(kind: String) -> bool:
+	if not GRENADE_PRICES.has(kind) or grenade_total() >= GRENADE_MAX:
+		return false
+	var price: int = GRENADE_PRICES[kind]
+	if gold < price:
+		return false
+	gold -= price
+	grenades[kind] = grenade_count(kind) + 1
+	_after_purchase()
+	return true
+
+
+## 退回一個投擲物（想換別種時用），拿回一半的錢
+func sell_grenade(kind: String) -> bool:
+	if grenade_count(kind) <= 0:
+		return false
+	grenades[kind] = grenade_count(kind) - 1
+	gold += grenade_refund(kind)
+	_after_purchase()
+	return true
+
+
 ## 在世界地圖上用掉一個繃帶回血
 func use_bandage() -> bool:
 	if bandages <= 0 or hp >= MAX_HP:
@@ -639,6 +734,7 @@ func save() -> void:
 	cfg.set_value("run", "hp", hp)
 	cfg.set_value("run", "clock", clock)
 	cfg.set_value("run", "lights", lights)
+	cfg.set_value("run", "grenades", grenades)
 	cfg.set_value("run", "food_bought", food_bought)
 	cfg.set_value("run", "kills_total", kills_total)
 	cfg.save(SAVE_PATH)
@@ -670,6 +766,14 @@ func load_save() -> void:
 	clock = maxi(int(cfg.get_value("run", "clock", 0)), 0)
 	var l: Variant = cfg.get_value("run", "lights", {})
 	lights = l if l is Dictionary else {}
+	# 投擲物：只認得的種類才留下，總數不超過上限
+	grenades = {}
+	var g: Variant = cfg.get_value("run", "grenades", {})
+	if g is Dictionary:
+		var gd: Dictionary = g
+		for k in Grenade.ORDER:
+			var room := GRENADE_MAX - grenade_total()
+			grenades[k] = clampi(int(gd.get(k, 0)), 0, room)
 	# 舊存檔只有六個邦國：邦國變多之後，要全部攻下才算勝利
 	won = won and conquered.size() >= NATIONS.size()
 	# 舊存檔的手槍是無限子彈，沒有記錄數量：補上開局的份量

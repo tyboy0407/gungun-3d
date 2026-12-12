@@ -22,6 +22,7 @@ var _time: Label
 var _notice: Label
 var _bandage: Label
 var _torch: Label
+var _nade: Label
 var _prompt: Label
 var _slots: Array[Label] = []
 var _feed: VBoxContainer
@@ -39,6 +40,8 @@ var _flash := 0.0
 var _dmg: Array[Dictionary] = []
 var _notice_t := 0.0
 var _scope_tex: ImageTexture
+## 被閃光彈閃到後畫面全白的剩餘時間
+var _white := 0.0
 
 
 func _ready() -> void:
@@ -54,6 +57,7 @@ func _ready() -> void:
 	_notice = _label(20, C_ACCENT, HORIZONTAL_ALIGNMENT_CENTER)
 	_bandage = _label(19, C_MAIN)
 	_torch = _label(17, C_DIM, HORIZONTAL_ALIGNMENT_RIGHT)
+	_nade = _label(17, C_MAIN)
 	_prompt =_label(24, C_ACCENT, HORIZONTAL_ALIGNMENT_CENTER)
 	for i in player.weapons.data.size():
 		_slots.append(_label(19, C_DIM, HORIZONTAL_ALIGNMENT_RIGHT))
@@ -67,6 +71,7 @@ func _ready() -> void:
 	_layout()
 
 	player.damaged.connect(_on_damaged)
+	player.blinded.connect(_on_blinded)
 	player.weapons.hit_confirmed.connect(_on_hit)
 
 
@@ -120,6 +125,10 @@ func _layout() -> void:
 	_bandage.visible = not touch_mode
 	_bandage.position = _hp.position + Vector2(132, 22)
 	_bandage.size = Vector2(220, 30)
+	# 投擲物：放在繃帶上面一行（觸控時由「投擲」按鈕顯示）
+	_nade.visible = not touch_mode
+	_nade.position = _hp.position + Vector2(132, -6)
+	_nade.size = Vector2(560, 26)
 	# 手電筒狀態：放在武器名稱上方（觸控時由「燈」按鈕顯示）
 	_torch.position = _wname.position + Vector2(0, -26)
 	_torch.size = Vector2(360, 24)
@@ -149,6 +158,12 @@ func _process(delta: float) -> void:
 	_wname.text = d.display_name
 	_bandage.text = "繃帶 ×%d　[Q]" % player.bandages
 	_bandage.add_theme_color_override("font_color", C_MAIN if player.bandages > 0 else C_DIM)
+	var nade_text := ""
+	for k in Grenade.ORDER:
+		var item := "%s %d" % [Grenade.KINDS[k]["name"], player.grenade_count(k)]
+		nade_text += ("【%s】" % item if k == player.grenade_sel else item) + "　"
+	_nade.text = "投擲 [G]　%s[T] 切換" % nade_text
+	_nade.visible = not touch_mode and player.grenade_total() > 0
 	_torch.visible = not touch_mode and ws.has_torch()
 	_torch.text = "手電筒　%s　[F]" % ("開" if ws.light_on else "關")
 	_torch.add_theme_color_override("font_color", C_ACCENT if ws.light_on else C_DIM)
@@ -181,6 +196,7 @@ func _process(delta: float) -> void:
 
 	_hit_t = maxf(_hit_t - delta, 0.0)
 	_flash = maxf(_flash - delta * 1.8, 0.0)
+	_white = maxf(_white - delta, 0.0)
 	for e in _dmg:
 		e["t"] = float(e["t"]) - delta
 	_dmg = _dmg.filter(func(e: Dictionary) -> bool: return float(e["t"]) > 0.0)
@@ -246,6 +262,16 @@ func _on_hit(headshot: bool, killed: bool) -> void:
 func _on_damaged(from_pos: Vector3) -> void:
 	_flash = 1.0
 	_dmg.append({"pos": from_pos, "t": 1.4})
+
+
+## 被閃光彈閃到：越近、越正對著看，白得越久（最久約 3 秒）
+func _on_blinded(strength: float) -> void:
+	_white = maxf(_white, 0.6 + strength * 2.4)
+
+
+## 目前畫面被閃白的程度（0~1）
+func white_out() -> float:
+	return clampf(_white / 0.9, 0.0, 1.0)
 
 
 # ---------------------------------------------------------------- 繪製
@@ -337,7 +363,42 @@ func _draw() -> void:
 	draw_rect(Rect2(hp_pos + Vector2(8, 0), Vector2(8, 24)), hp_col)
 	draw_rect(Rect2(hp_pos + Vector2(0, 8), Vector2(24, 8)), hp_col)
 
+	_draw_grenade_warnings(c)
 	_draw_radar()
+
+	# 閃光彈：整個畫面閃白，慢慢恢復
+	if _white > 0.0:
+		draw_rect(Rect2(Vector2.ZERO, size), Color(1, 1, 1, white_out()))
+
+
+## 附近有還沒爆的手榴彈：在它的方向畫一個閃爍的警告標記，越近越大
+func _draw_grenade_warnings(c: Vector2) -> void:
+	if not player.alive:
+		return
+	var font := get_theme_default_font()
+	var inv := Basis(Vector3.UP, player.yaw).inverse()
+	var danger := false
+	for g in Grenade.live:
+		if not is_instance_valid(g) or g.kind != "frag":
+			continue
+		var d := g.global_position.distance_to(player.global_position)
+		if d > 13.0:
+			continue
+		danger = danger or d < float(Grenade.KINDS["frag"]["radius"])
+		var local := inv * (g.global_position - player.global_position)
+		var dir := Vector2(local.x, local.z)
+		dir = dir.normalized() if dir.length() > 0.3 else Vector2.UP
+		var p := c + dir * 150.0
+		var blink := 0.55 + 0.45 * sin(Time.get_ticks_msec() * 0.02)
+		var r := lerpf(20.0, 11.0, clampf(d / 13.0, 0.0, 1.0))
+		draw_circle(p, r + 3.0, Color(0, 0, 0, 0.55))
+		draw_circle(p, r, Color(1.0, 0.3, 0.1, blink))
+		draw_string(font, p + Vector2(-r, r * 0.42), "!", HORIZONTAL_ALIGNMENT_CENTER, r * 2.0, int(r * 1.3), Color.WHITE)
+	if danger:
+		var text := "手榴彈！快離開"
+		var pos := Vector2(c.x - 200.0, c.y - 96.0)
+		draw_string_outline(font, pos, text, HORIZONTAL_ALIGNMENT_CENTER, 400.0, 26, 6, Color(0, 0, 0, 0.85))
+		draw_string(font, pos, text, HORIZONTAL_ALIGNMENT_CENTER, 400.0, 26, C_RED)
 
 
 func _draw_radar() -> void:
@@ -358,6 +419,16 @@ func _draw_radar() -> void:
 		if p.length() > r - 5.0:
 			p = p.normalized() * (r - 5.0)
 		draw_circle(c + p, 4.0, C_RED)
+	# 突襲的直升機：黃色菱形
+	for n2 in get_tree().get_nodes_in_group("heli"):
+		var heli := n2 as Node3D
+		var hl := inv * (heli.global_position - player.global_position)
+		var hp := Vector2(hl.x, hl.z) * scale_px
+		if hp.length() > r - 6.0:
+			hp = hp.normalized() * (r - 6.0)
+		var q := c + hp
+		draw_colored_polygon(PackedVector2Array([q + Vector2(0, -7), q + Vector2(6, 0), q + Vector2(0, 7), q + Vector2(-6, 0)]),
+			C_ACCENT)
 	# 玩家箭頭
 	draw_colored_polygon(PackedVector2Array([c + Vector2(0, -8), c + Vector2(6, 6), c + Vector2(-6, 6)]), C_MAIN)
 
@@ -469,10 +540,12 @@ func show_start() -> void:
 		lines += "左側搖桿：移動（輕推＝靜步，推到底＝跑步）　　右側滑動：瞄準\n"
 		lines += "射擊鍵可按住拖曳壓槍　　下方按鈕：切換武器　　狙擊槍請按「開鏡」再射擊\n"
 		lines += "「繃帶」包紮回復生命　　摸到敵人背後會出現「處決」按鈕　　「燈」開關手電筒\n"
+		lines += "「投擲」朝準星方向丟出投擲物　　「換」切換手榴彈／閃光彈／煙霧彈\n"
 	else:
 		lines += "WASD 移動　　滑鼠 瞄準　　左鍵 射擊　　右鍵 狙擊鏡　　R 換彈\n"
 		lines += "1–5／滾輪 切換武器（5 小刀）　　空白鍵 跳躍　　Ctrl 蹲下　　Shift 靜步\n"
 		lines += "Q 繃帶（包紮 2.5 秒，生命 +%d）　　E 從背後處決　　F 手電筒　　Esc 暫停\n" % Player.BANDAGE_HEAL
+		lines += "G 丟投擲物　　T 切換手榴彈／閃光彈／煙霧彈（這一場帶了 %d 個）\n" % player.grenade_total()
 	lines += "\n跑步聲和槍聲會引來敵人；靜步或蹲著走才不會被聽見。\n"
 	lines += "趁敵人還沒發現，摸到他背後就能處決。子彈打光只剩小刀。"
 	if player.night:
@@ -480,6 +553,8 @@ func show_start() -> void:
 		lines += "有些守軍打著手電筒巡邏：被光束掃到就等於被看見。"
 		if not _any_torch():
 			lines += "\n你的槍沒有裝手電筒（軍械庫可以加裝）。"
+	if bool(cfg.get("big", false)):
+		lines += "\n\n【大國】這張地圖比一般邦國大得多，守軍也多。少數守軍會丟手榴彈逼你離開掩體。"
 	if int(cfg.get("hp", 100)) < int(cfg.get("max_hp", 100)):
 		lines += "\n\n你帶著傷上場：生命 %d / %d。" % [player.hp, player.max_hp]
 	_menu_body.text = lines

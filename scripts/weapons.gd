@@ -63,6 +63,22 @@ var _stab_t := -1.0
 var _exec_t := -1.0
 var _exec_total := 1.0
 var _exec_prev := 0
+## 換彈動作：開始換彈時彈匣是不是空的（空的才需要拉槍機）、動作做到哪裡為止、途中要播的聲音
+var _reload_empty := false
+var _reload_cut := 1.0
+var _reload_events: Array = []
+## 換彈動作目前的姿勢（每一幀往 ReloadAnim 給的目標值靠近，動作才會圓滑）
+var _ra_pos := Vector3.ZERO
+var _ra_rot := Vector3.ZERO
+var _ra_hand := Vector3.ZERO
+var _ra_mag := Vector3.ZERO
+var _ra_bolt := 0.0
+var _ra_reach := 0.0
+var _ra_slide := 0.0
+## 開槍時滑套／拉柄後退再復位
+var _action_kick := 0.0
+## 丟投擲物時槍暫時壓低的動畫時間；-1 代表沒有在丟
+var _throw_t := -1.0
 
 
 func _ready() -> void:
@@ -196,6 +212,16 @@ func lock_fire(t: float) -> void:
 	_fire_lock = maxf(_fire_lock, t)
 
 
+## 丟投擲物：槍往下壓一下、暫時不能開槍，換彈和開鏡會被打斷
+func throw_anim() -> void:
+	_set_scope(false)
+	_want_rescope = false
+	if state == St.RELOAD:
+		state = St.READY
+	_throw_t = 0.0
+	lock_fire(0.55)
+
+
 func _can_input() -> bool:
 	return active and player.input_enabled and player.alive and not player.busy()
 
@@ -280,6 +306,14 @@ func _begin_draw() -> void:
 	_spray = 0.0
 	_bloom = 0.0
 	_buffer = 0.0
+	_ra_pos = Vector3.ZERO
+	_ra_rot = Vector3.ZERO
+	_ra_hand = Vector3.ZERO
+	_ra_mag = Vector3.ZERO
+	_ra_bolt = 0.0
+	_ra_reach = 0.0
+	_ra_slide = 0.0
+	_action_kick = 0.0
 	Sfx.play("draw", -8.0)
 	weapon_changed.emit(current)
 
@@ -317,12 +351,24 @@ func start_reload() -> void:
 	_want_rescope = false
 	state = St.RELOAD
 	_reload_stage = 0
+	_reload_empty = mags[current] == 0
 	if d.shell_reload:
 		_timer = d.shell_time + 0.2
 	else:
-		_timer = d.reload_time
-		_reload_total = d.reload_time
-		Sfx.play("mag_out", -4.0)
+		# 彈匣裡還有子彈：膛內有彈，不用拉槍機，換得比較快
+		_reload_cut = 1.0
+		var total := d.reload_time
+		if not _reload_empty and ReloadAnim.TACTICAL_CUT.has(d.id):
+			_reload_cut = float(ReloadAnim.TACTICAL_CUT[d.id])
+			total *= ReloadAnim.TACTICAL_TIME
+		_timer = total
+		_reload_total = total
+		_reload_events = ReloadAnim.events(d.id)
+
+
+## 換彈動作目前做到哪裡（0~1，對應 ReloadAnim 的軌道）
+func _reload_p() -> float:
+	return clampf(1.0 - _timer / _reload_total, 0.0, 1.0) * _reload_cut
 
 
 ## 撿到敵人掉的彈藥：每把持有的槍補少量子彈
@@ -410,17 +456,19 @@ func _update_state(delta: float, d: WeaponData) -> void:
 					if mags[current] < d.mag_size and reserves[current] != 0:
 						_timer = d.shell_time
 					else:
+						# 裝完：拉一下護木上膛
 						state = St.READY
-						_cooldown = maxf(_cooldown, 0.35)
-						Sfx.play("pump", -4.0)
+						_cooldown = maxf(_cooldown, 0.55)
+						_cycle_t = 0.14
+						_cycle_snd = false
 			else:
-				var prog := 1.0 - _timer / _reload_total
-				if _reload_stage == 0 and prog > 0.55:
-					_reload_stage = 1
-					Sfx.play("mag_in", -3.0)
-				elif _reload_stage == 1 and prog > 0.85:
-					_reload_stage = 2
-					Sfx.play("bolt", -4.0)
+				var prog := _reload_p()
+				while _reload_stage < _reload_events.size():
+					var ev: Array = _reload_events[_reload_stage]
+					if prog < float(ev[0]):
+						break
+					_reload_stage += 1
+					Sfx.play(str(ev[1]), float(ev[2]), float(ev[3]))
 				if _timer <= 0.0:
 					var need := d.mag_size - mags[current]
 					if reserves[current] < 0:
@@ -495,6 +543,7 @@ func _fire(d: WeaponData) -> void:
 	# 槍模後座、火光、聲音
 	_kick_z += d.kick_z
 	_kick_r += d.kick_rot
+	_action_kick = 1.0
 	_show_flash()
 	Sfx.play(d.sound, d.volume - 2.0, randf_range(0.96, 1.04))
 	if d.cycle != "":
@@ -679,20 +728,44 @@ func _update_viewmodel(delta: float, d: WeaponData) -> void:
 		player.take_look_delta()
 		return
 
-	# 收槍 / 舉槍 / 換彈時把槍壓低
-	var lower_target := 0.0
-	var tilt_target := 0.0
-	match state:
-		St.SWITCH_OUT:
-			lower_target = 1.0
-		St.RELOAD:
-			if d.shell_reload:
-				lower_target = 0.3
-				tilt_target = 0.35
-			elif _timer > 0.32:
-				lower_target = 0.72
-				tilt_target = 0.3
+	# 收槍 / 舉槍時把槍壓低
+	var lower_target := 1.0 if state == St.SWITCH_OUT else 0.0
+	if _throw_t >= 0.0:
+		_throw_t += delta
+		lower_target = maxf(lower_target, 0.75 if _throw_t < 0.32 else 0.0)
+		if _throw_t > 0.5:
+			_throw_t = -1.0
 	_lower = lerpf(_lower, lower_target, 1.0 - exp(-13.0 * delta))
+
+	# 換彈動作：依進度取出這一刻的目標姿勢（槍身、左手、彈匣、槍栓、滑套）
+	var t_pos := Vector3.ZERO
+	var t_rot := Vector3.ZERO
+	var t_hand := Vector3.ZERO
+	var t_mag := Vector3.ZERO
+	var t_bolt := 0.0
+	var t_reach := 0.0
+	var t_slide := 0.0
+	var shell_on := false
+	if state == St.RELOAD:
+		if d.shell_reload:
+			var ph := clampf(1.0 - _timer / d.shell_time, 0.0, 1.0)
+			t_pos = ReloadAnim.SHELL_POS
+			t_rot = ReloadAnim.SHELL_ROT
+			t_hand = ReloadAnim.value(d.id, "hand_l", ph, Vector3.ZERO)
+			shell_on = ph > 0.25 and ph < 0.9
+		else:
+			var p := _reload_p()
+			t_pos = ReloadAnim.value(d.id, "pos", p, Vector3.ZERO)
+			t_rot = ReloadAnim.value(d.id, "rot", p, Vector3.ZERO)
+			t_hand = ReloadAnim.value(d.id, "hand_l", p, Vector3.ZERO)
+			t_mag = ReloadAnim.value(d.id, "mag", p, Vector3.ZERO)
+			t_bolt = ReloadAnim.value(d.id, "bolt", p, 0.0)
+			t_reach = ReloadAnim.value(d.id, "reach", p, 0.0)
+			if _reload_empty:
+				t_slide = ReloadAnim.value(d.id, "slide", p, 0.0)
+	elif d.id == "pistol" and mags[current] == 0:
+		# 手槍打到空倉：滑套停在後面
+		t_slide = 0.032
 
 	# 後座：槍往後頂、槍口上揚，再彈回
 	_kick_z = lerpf(_kick_z, 0.0, 1.0 - exp(-15.0 * delta))
@@ -713,7 +786,6 @@ func _update_viewmodel(delta: float, d: WeaponData) -> void:
 	var rot := Vector3(0.0, deg_to_rad(2.5), 0.0)
 	pos.y -= _lower * 0.24
 	rot.x -= _lower * 0.85
-	rot.z += tilt_target * _lower
 	pos.z += _kick_z
 	pos.y += _kick_z * 0.12
 	rot.x += deg_to_rad(_kick_r)
@@ -758,6 +830,10 @@ func _update_viewmodel(delta: float, d: WeaponData) -> void:
 			rot.z -= a * 0.28
 			pos.y -= a * 0.03
 			pos.x -= a * 0.02
+			# 右手離開握把去拉槍栓：扳起、往後拉、推回、壓下
+			if state != St.RELOAD:
+				t_reach = smoothstep(0.0, 0.16, k2) * (1.0 - smoothstep(0.84, 1.0, k2))
+				t_bolt = clampf(1.0 - absf(k2 - 0.5) / 0.34, 0.0, 1.0)
 			if not _cycle_snd and _cycle_t > 0.4:
 				_cycle_snd = true
 				Sfx.play("bolt", -3.0, 0.85)
@@ -766,8 +842,67 @@ func _update_viewmodel(delta: float, d: WeaponData) -> void:
 		else:
 			_cycle_t = -1.0
 
+	# 讓各零件圓滑地跟上目標姿勢
+	var k_body := 1.0 - exp(-15.0 * delta)
+	var k_part := 1.0 - exp(-24.0 * delta)
+	_ra_pos = _ra_pos.lerp(t_pos, k_body)
+	_ra_rot = _ra_rot.lerp(t_rot, k_body)
+	_ra_hand = _ra_hand.lerp(t_hand, k_part)
+	_ra_mag = _ra_mag.lerp(t_mag, k_part)
+	_ra_bolt = lerpf(_ra_bolt, t_bolt, k_part)
+	_ra_reach = lerpf(_ra_reach, t_reach, k_part)
+	_ra_slide = lerpf(_ra_slide, t_slide, 1.0 - exp(-40.0 * delta))
+	_action_kick = move_toward(_action_kick, 0.0, delta * 11.0)
+	pos += _ra_pos
+	rot += _ra_rot
+	_pose_parts(shell_on)
+
 	_vm.position = pos * VM_SCALE
 	_vm.rotation = rot
+
+
+## 把換彈動作的姿勢套到目前這把槍的零件上
+func _pose_parts(shell_on: bool) -> void:
+	var m := _models[current]
+	var hand_l := Vector3.ZERO
+	var arm_l: Node3D = m.get_node_or_null("ArmL")
+	if arm_l != null:
+		var off := _ra_hand
+		# 散彈槍的左手平常跟著護木前後滑動
+		var pump: Node3D = m.get_node_or_null("Pump")
+		if pump != null:
+			off.z += pump.position.z * clampf(1.0 - _ra_hand.length() / 0.08, 0.0, 1.0)
+		var rest: Vector3 = arm_l.get_meta("hand")
+		var elbow: Vector3 = arm_l.get_meta("elbow")
+		hand_l = rest + off
+		GunBuilder.pose_arm(arm_l, hand_l, elbow + off * 0.3)
+	var arm_r: Node3D = m.get_node_or_null("ArmR")
+	if arm_r != null:
+		var off_r := ReloadAnim.bolt_hand(_ra_bolt) * _ra_reach
+		var rest_r: Vector3 = arm_r.get_meta("hand")
+		var elbow_r: Vector3 = arm_r.get_meta("elbow")
+		GunBuilder.pose_arm(arm_r, rest_r + off_r, elbow_r + off_r * 0.3)
+	var mag: Node3D = m.get_node_or_null("Mag")
+	if mag != null:
+		var mag_rest: Vector3 = mag.get_meta("rest")
+		mag.position = mag_rest + _ra_mag
+		mag.visible = _ra_mag.y > -0.44
+	var bolt: Node3D = m.get_node_or_null("Bolt")
+	if bolt != null:
+		var bolt_rest: Vector3 = bolt.get_meta("rest")
+		if data[current].cycle == "bolt":
+			# 栓動式：先把栓柄往上扳，再整支往後拉
+			bolt.rotation.z = clampf(_ra_bolt / 0.4, 0.0, 1.0) * 0.95
+			bolt.position = bolt_rest + Vector3(0, 0, clampf((_ra_bolt - 0.4) / 0.6, 0.0, 1.0) * 0.075)
+		else:
+			bolt.position = bolt_rest + Vector3(0, 0, _ra_bolt * 0.065 + _action_kick * 0.05)
+	var slide: Node3D = m.get_node_or_null("Slide")
+	if slide != null:
+		slide.position.z = maxf(_ra_slide, _action_kick * 0.032)
+	var shell: Node3D = m.get_node_or_null("Shell")
+	if shell != null:
+		shell.visible = shell_on
+		shell.position = hand_l + Vector3(0.0, 0.04, -0.03)
 
 
 ## 處決動畫（第一人稱）：左手伸出壓制 → 右手持刀刺入 → 收手，結束後換回原本的武器

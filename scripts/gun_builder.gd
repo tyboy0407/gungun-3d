@@ -40,9 +40,25 @@ static func mat(n: String) -> StandardMaterial3D:
 			m.metallic = 0.9
 			m.roughness = 0.1
 		"blade":
-			m.albedo_color = Color(0.74, 0.76, 0.78)
-			m.metallic = 0.75
-			m.roughness = 0.28
+			m.albedo_color = Color(0.72, 0.74, 0.77)
+			m.metallic = 0.7
+			m.roughness = 0.3
+			# 刀身是自己拼的網格，兩面都要畫
+			m.cull_mode = BaseMaterial3D.CULL_DISABLED
+		"blade_dark":
+			m.albedo_color = Color(0.36, 0.37, 0.4)
+			m.metallic = 0.6
+			m.roughness = 0.45
+		"grip":
+			m.albedo_color = Color(0.17, 0.19, 0.14)
+			m.roughness = 0.85
+		"brass":
+			m.albedo_color = Color(0.78, 0.6, 0.25)
+			m.metallic = 0.7
+			m.roughness = 0.35
+		"shell":
+			m.albedo_color = Color(0.62, 0.12, 0.1)
+			m.roughness = 0.6
 		"cloth":
 			m.albedo_color = Color(0.9, 0.88, 0.8)
 			m.roughness = 0.95
@@ -147,43 +163,141 @@ static func _muzzle(p: Node3D, pos: Vector3) -> void:
 
 
 ## 第一人稱的手臂：手套 + 往畫面外延伸的前臂
-static func _arm(p: Node3D, hand: Vector3, elbow: Vector3) -> void:
+## arm_name 給 "ArmL"／"ArmR" 的手臂可以在換彈動畫裡移動（見 pose_arm）
+static func _arm(p: Node3D, hand: Vector3, elbow: Vector3, arm_name := "") -> Node3D:
 	if not _vm:
-		return
-	var dir := elbow - hand
-	var length := dir.length()
+		return null
 	var pivot := Node3D.new()
-	pivot.transform = Transform3D(Basis.looking_at(dir, Vector3.UP), hand)
+	if arm_name != "":
+		pivot.name = arm_name
 	p.add_child(pivot)
 	_box(pivot, Vector3(0.078, 0.09, 0.11), Vector3(0, 0, -0.01), "glove")
-	_box(pivot, Vector3(0.068, 0.07, length), Vector3(0, 0, -length * 0.5 - 0.05), "sleeve")
+	_box(pivot, Vector3(0.068, 0.07, 1.0), Vector3.ZERO, "sleeve").name = "Sleeve"
+	pivot.set_meta("hand", hand)
+	pivot.set_meta("elbow", elbow)
+	pose_arm(pivot, hand, elbow)
+	return pivot
+
+
+## 把手臂擺到新的位置：手套在 hand，前臂往 elbow 延伸
+static func pose_arm(pivot: Node3D, hand: Vector3, elbow: Vector3) -> void:
+	var dir := elbow - hand
+	var length := maxf(dir.length(), 0.05)
+	pivot.transform = Transform3D(Basis.looking_at(dir, Vector3.UP), hand)
+	var sleeve: Node3D = pivot.get_node("Sleeve")
+	sleeve.scale = Vector3(1, 1, length)
+	sleeve.position = Vector3(0, 0, -length * 0.5 - 0.05)
+
+
+## 換彈動畫會移動的零件（彈匣、滑套、槍栓…）：放在一個具名節點裡，並記下原本的位置
+static func _part(p: Node3D, part_name: String, pos: Vector3, rot_deg := Vector3.ZERO) -> Node3D:
+	var n := Node3D.new()
+	n.name = part_name
+	n.position = pos
+	n.rotation_degrees = rot_deg
+	n.set_meta("rest", pos)
+	n.set_meta("rest_rot", n.rotation)
+	p.add_child(n)
+	return n
 
 
 # ---------------------------------------------------------------- 手槍
 
 static func _pistol(g: Node3D) -> void:
-	_box(g, Vector3(0.03, 0.036, 0.19), Vector3(0, 0.03, -0.04), "metal")            # 滑套
+	var slide := _part(g, "Slide", Vector3.ZERO)                                      # 滑套（射擊與空倉時會後退）
+	_box(slide, Vector3(0.03, 0.036, 0.19), Vector3(0, 0.03, -0.04), "metal")
+	_box(slide, Vector3(0.006, 0.008, 0.008), Vector3(0, 0.052, -0.125), "poly")      # 準星
+	_box(slide, Vector3(0.016, 0.008, 0.008), Vector3(0, 0.052, 0.045), "poly")       # 照門
+	_cyl(g, 0.0085, 0.17, Vector3(0, 0.031, -0.045), "blade_dark")                    # 槍管（滑套後退時露出來）
 	_box(g, Vector3(0.028, 0.022, 0.15), Vector3(0, 0.004, -0.03), "poly")           # 槍身
 	_box(g, Vector3(0.029, 0.105, 0.046), Vector3(0, -0.052, 0.036), "poly", Vector3(-14, 0, 0))  # 握把
 	_box(g, Vector3(0.018, 0.007, 0.055), Vector3(0, -0.026, -0.022), "poly")        # 扳機護弓
 	_box(g, Vector3(0.018, 0.02, 0.006), Vector3(0, -0.015, -0.049), "poly")
 	_cyl(g, 0.0075, 0.012, Vector3(0, 0.031, -0.14), "poly")                         # 槍口
-	_box(g, Vector3(0.006, 0.008, 0.008), Vector3(0, 0.052, -0.125), "poly")         # 準星
-	_box(g, Vector3(0.016, 0.008, 0.008), Vector3(0, 0.052, 0.045), "poly")          # 照門
+	var mag := _part(g, "Mag", Vector3(0, -0.052, 0.036), Vector3(-14, 0, 0))         # 彈匣（藏在握把裡）
+	_box(mag, Vector3(0.02, 0.104, 0.034), Vector3.ZERO, "metal")
+	_box(mag, Vector3(0.026, 0.008, 0.042), Vector3(0, -0.055, 0), "poly")            # 彈匣底板
+	_box(mag, Vector3(0.012, 0.006, 0.02), Vector3(0, 0.054, -0.004), "brass")        # 最上面那發子彈
 	_muzzle(g, Vector3(0, 0.031, -0.15))
-	_arm(g, Vector3(0.0, -0.055, 0.04), Vector3(0.13, -0.2, 0.42))
-	_arm(g, Vector3(-0.035, -0.072, 0.03), Vector3(-0.3, -0.22, 0.32))
+	_arm(g, Vector3(0.0, -0.055, 0.04), Vector3(0.13, -0.2, 0.42), "ArmR")
+	_arm(g, Vector3(-0.035, -0.072, 0.03), Vector3(-0.3, -0.22, 0.32), "ArmL")
 
 
 # ---------------------------------------------------------------- 小刀、處決與包紮用的手
 
+## 軍用刺刀式的戰鬥刀：削尖的刀背（clip point）、血槽、刀背鋸齒、帶槍口環的護手、環紋握柄與金屬柄尾
 static func _knife(g: Node3D) -> void:
-	_box(g, Vector3(0.008, 0.046, 0.24), Vector3(0, 0.016, -0.17), "blade")           # 刀身
-	_box(g, Vector3(0.008, 0.028, 0.07), Vector3(0, 0.006, -0.31), "blade", Vector3(-20, 0, 0))  # 刀尖
-	_box(g, Vector3(0.05, 0.062, 0.014), Vector3(0, 0.01, -0.044), "metal")           # 護手
-	_box(g, Vector3(0.03, 0.038, 0.12), Vector3(0, 0.004, 0.022), "poly")             # 握柄
-	_muzzle(g, Vector3(0, 0.016, -0.33))
-	_arm(g, Vector3(0.0, -0.03, 0.05), Vector3(0.1, -0.2, 0.45))
+	var blade := MeshInstance3D.new()
+	blade.mesh = _blade_mesh()
+	blade.material_override = mat("blade")
+	if _vm:
+		blade.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	g.add_child(blade)
+	_box(g, Vector3(0.0072, 0.0055, 0.125), Vector3(0, 0.0195, -0.135), "blade_dark")           # 血槽
+	for i in 7:
+		_box(g, Vector3(0.0058, 0.006, 0.006), Vector3(0, 0.0305, -0.064 - i * 0.0105), "blade", Vector3(45, 0, 0))  # 刀背鋸齒
+	_box(g, Vector3(0.008, 0.016, 0.03), Vector3(0, -0.006, -0.062), "blade_dark")              # 刀根（未開鋒）
+	# 護手：上方是槍口環，下方往前勾
+	_box(g, Vector3(0.017, 0.07, 0.011), Vector3(0, 0.004, -0.044), "metal")
+	_box(g, Vector3(0.015, 0.011, 0.02), Vector3(0, -0.031, -0.05), "metal")
+	var ring := TorusMesh.new()
+	ring.inner_radius = 0.0085
+	ring.outer_radius = 0.0145
+	ring.rings = 14
+	ring.ring_segments = 6
+	_add(g, ring, Vector3(0, 0.05, -0.044), "metal", Vector3(90, 0, 0))
+	# 握柄：橢圓斷面，一圈一圈的防滑環紋
+	_cyl(g, 0.0152, 0.118, Vector3(0, 0.004, 0.021), "grip").scale = Vector3(0.8, 1, 1)
+	for i in 6:
+		_cyl(g, 0.0176, 0.0085, Vector3(0, 0.004, -0.025 + i * 0.0185), "poly").scale = Vector3(0.8, 1, 1)
+	# 柄尾：金屬尾蓋與繫繩孔
+	_cyl(g, 0.0182, 0.016, Vector3(0, 0.004, 0.088), "metal").scale = Vector3(0.82, 1, 1)
+	_box(g, Vector3(0.007, 0.016, 0.01), Vector3(0, 0.004, 0.1), "metal")
+	_muzzle(g, Vector3(0, 0.006, -0.35))
+	_arm(g, Vector3(0.0, -0.018, 0.03), Vector3(0.1, -0.2, 0.45))
+
+
+## 刀身：側面輪廓是削尖刀背的形狀，斷面從刀背往刀刃收成一線（看得到研磨面的反光）
+static func _blade_mesh() -> ArrayMesh:
+	# 每一站：z、刀背 y、刀刃 y、該處的半厚度比例
+	var prof := [
+		[-0.048, 0.029, -0.014, 1.0],
+		[-0.078, 0.029, -0.0185, 1.0],
+		[-0.2, 0.029, -0.0185, 1.0],
+		[-0.255, 0.029, -0.016, 1.0],
+		[-0.29, 0.0215, -0.0105, 0.7],
+		[-0.325, 0.0115, -0.002, 0.4],
+		[-0.352, 0.004, 0.004, 0.0],
+	]
+	var half := 0.0029
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	st.set_smooth_group(-1)
+	for i in prof.size() - 1:
+		var a: Array = prof[i]
+		var b: Array = prof[i + 1]
+		var za: float = a[0]
+		var zb: float = b[0]
+		var ta: float = half * float(a[3])
+		var tb: float = half * float(b[3])
+		# 研磨線：刀面平的部分到這裡為止，再往下收成刀刃
+		var ga: float = lerpf(a[2], a[1], 0.48)
+		var gb: float = lerpf(b[2], b[1], 0.48)
+		# 削尖的那一段刀背也磨薄（假刃）
+		var sa: float = ta * (1.0 if i < 3 else 0.45)
+		var sb: float = tb * (1.0 if i < 2 else 0.45)
+		for side in [-1.0, 1.0]:
+			var s: float = side
+			_quad(st, Vector3(s * sa, a[1], za), Vector3(s * sb, b[1], zb), Vector3(s * tb, gb, zb), Vector3(s * ta, ga, za))
+			_quad(st, Vector3(s * ta, ga, za), Vector3(s * tb, gb, zb), Vector3(0, b[2], zb), Vector3(0, a[2], za))
+		_quad(st, Vector3(-sa, a[1], za), Vector3(sa, a[1], za), Vector3(sb, b[1], zb), Vector3(-sb, b[1], zb))
+	st.generate_normals()
+	return st.commit()
+
+
+static func _quad(st: SurfaceTool, a: Vector3, b: Vector3, c: Vector3, d: Vector3) -> void:
+	for v in [a, b, c, a, c, d]:
+		st.add_vertex(v)
 
 
 ## 處決時伸出去壓制敵人的左手
@@ -211,13 +325,18 @@ static func _rifle(g: Node3D) -> void:
 	_box(g, Vector3(0.012, 0.052, 0.014), Vector3(0, 0.095, -0.44), "metal")         # 準星座
 	_box(g, Vector3(0.022, 0.012, 0.3), Vector3(0, 0.079, -0.09), "poly")            # 上導軌
 	_box(g, Vector3(0.03, 0.03, 0.04), Vector3(0, 0.098, 0.02), "poly")              # 照門
-	_box(g, Vector3(0.03, 0.17, 0.062), Vector3(0, -0.078, -0.11), "metal", Vector3(13, 0, 0))   # 彈匣
+	var mag := _part(g, "Mag", Vector3(0, -0.078, -0.11), Vector3(13, 0, 0))          # 彈匣（換彈時整個拔下來）
+	_box(mag, Vector3(0.03, 0.17, 0.062), Vector3.ZERO, "metal")
+	_box(mag, Vector3(0.032, 0.012, 0.066), Vector3(0, -0.086, 0), "poly")            # 彈匣底板
+	_box(mag, Vector3(0.016, 0.008, 0.04), Vector3(0, 0.088, -0.004), "brass")        # 最上面那發子彈
+	var bolt := _part(g, "Bolt", Vector3(0.03, 0.05, -0.07))                          # 拉柄（在機匣右側）
+	_cyl(bolt, 0.006, 0.03, Vector3.ZERO, "metal", Vector3(0, 0, 90))
 	_box(g, Vector3(0.036, 0.1, 0.046), Vector3(0, -0.055, 0.062), "poly", Vector3(-18, 0, 0))   # 握把
 	_box(g, Vector3(0.04, 0.058, 0.23), Vector3(0, 0.03, 0.195), "tan")              # 槍托
 	_box(g, Vector3(0.043, 0.11, 0.04), Vector3(0, 0.012, 0.32), "poly")             # 托底板
 	_muzzle(g, Vector3(0, 0.046, -0.7))
-	_arm(g, Vector3(0.0, -0.06, 0.066), Vector3(0.16, -0.22, 0.44))
-	_arm(g, Vector3(0.0, -0.01, -0.31), Vector3(-0.24, -0.2, 0.1))
+	_arm(g, Vector3(0.0, -0.06, 0.066), Vector3(0.16, -0.22, 0.44), "ArmR")
+	_arm(g, Vector3(0.0, -0.01, -0.31), Vector3(-0.24, -0.2, 0.1), "ArmL")
 
 
 # ---------------------------------------------------------------- 狙擊槍
@@ -237,12 +356,16 @@ static func _sniper(g: Node3D) -> void:
 	_cyl(g, 0.012, 0.03, Vector3(0, 0.148, -0.03), "metal", Vector3.ZERO)            # 調節鈕
 	_box(g, Vector3(0.02, 0.04, 0.02), Vector3(0, 0.08, -0.1), "metal")              # 鏡座
 	_box(g, Vector3(0.02, 0.04, 0.02), Vector3(0, 0.08, 0.05), "metal")
-	_box(g, Vector3(0.036, 0.07, 0.09), Vector3(0, -0.05, -0.08), "metal")           # 彈匣
-	_cyl(g, 0.007, 0.05, Vector3(0.05, 0.05, 0.06), "metal", Vector3(0, 0, 90))      # 槍栓
-	_cyl(g, 0.012, 0.02, Vector3(0.08, 0.05, 0.06), "poly", Vector3(0, 0, 90))
+	var mag := _part(g, "Mag", Vector3(0, -0.05, -0.08))                              # 彈匣
+	_box(mag, Vector3(0.036, 0.07, 0.09), Vector3.ZERO, "metal")
+	_box(mag, Vector3(0.014, 0.008, 0.07), Vector3(0, 0.038, 0), "brass")             # 最上面那發子彈
+	var bolt := _part(g, "Bolt", Vector3(0, 0.05, 0.06))                              # 槍栓（往上扳再往後拉）
+	_cyl(bolt, 0.008, 0.11, Vector3(0, 0, -0.03), "blade_dark")                       # 栓體
+	_cyl(bolt, 0.007, 0.05, Vector3(0.05, 0, 0), "metal", Vector3(0, 0, 90))          # 栓柄
+	_cyl(bolt, 0.012, 0.02, Vector3(0.08, 0, 0), "poly", Vector3(0, 0, 90))
 	_muzzle(g, Vector3(0, 0.046, -0.88))
-	_arm(g, Vector3(0.0, -0.062, 0.088), Vector3(0.16, -0.22, 0.46))
-	_arm(g, Vector3(0.0, -0.04, -0.2), Vector3(-0.25, -0.22, 0.16))
+	_arm(g, Vector3(0.0, -0.062, 0.088), Vector3(0.16, -0.22, 0.46), "ArmR")
+	_arm(g, Vector3(0.0, -0.04, -0.2), Vector3(-0.25, -0.22, 0.16), "ArmL")
 
 
 # ---------------------------------------------------------------- 散彈槍
@@ -260,6 +383,12 @@ static func _shotgun(g: Node3D) -> void:
 	pump.name = "Pump"
 	g.add_child(pump)
 	_box(pump, Vector3(0.052, 0.046, 0.17), Vector3(0, 0.018, -0.32), "wood")
+	_box(g, Vector3(0.03, 0.004, 0.07), Vector3(0, -0.006, -0.075), "poly")           # 機匣底部的裝彈口
+	if _vm:
+		var shell := _part(g, "Shell", Vector3.ZERO)                                  # 裝填時左手拿的那發散彈
+		_cyl(shell, 0.0105, 0.05, Vector3.ZERO, "shell")
+		_cyl(shell, 0.0108, 0.012, Vector3(0, 0, 0.024), "brass")
+		shell.visible = false
 	_muzzle(g, Vector3(0, 0.052, -0.65))
-	_arm(g, Vector3(0.0, -0.045, 0.1), Vector3(0.16, -0.22, 0.46))
-	_arm(pump, Vector3(0.0, -0.02, -0.32), Vector3(-0.24, -0.2, 0.1))
+	_arm(g, Vector3(0.0, -0.045, 0.1), Vector3(0.16, -0.22, 0.46), "ArmR")
+	_arm(g, Vector3(0.0, -0.02, -0.32), Vector3(-0.24, -0.2, 0.1), "ArmL")

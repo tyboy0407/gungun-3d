@@ -14,6 +14,7 @@ static var _puff_mesh: QuadMesh
 static var _fade: Gradient
 static var _flash_mesh: QuadMesh
 static var _flash_mat: StandardMaterial3D
+static var _white_mat: StandardMaterial3D
 static var _holes: Array[MeshInstance3D] = []
 static var _hole_i := 0
 
@@ -164,7 +165,7 @@ static func blood(pos: Vector3, dir: Vector3) -> void:
 
 
 static func _burst(pos: Vector3, dir: Vector3, color: Color, amount: int, speed: float,
-		life: float, gravity: Vector3, size_min: float, size_max: float) -> void:
+		life: float, gravity: Vector3, size_min: float, size_max: float, spread := 38.0) -> void:
 	var p := CPUParticles3D.new()
 	p.mesh = _puff_mesh
 	p.amount = amount
@@ -172,7 +173,7 @@ static func _burst(pos: Vector3, dir: Vector3, color: Color, amount: int, speed:
 	p.explosiveness = 0.95
 	p.lifetime = life
 	p.direction = dir
-	p.spread = 38.0
+	p.spread = spread
 	p.initial_velocity_min = speed * 0.35
 	p.initial_velocity_max = speed
 	p.gravity = gravity
@@ -203,3 +204,67 @@ static func flash(pos: Vector3, size := 0.45) -> void:
 	var tw := mi.create_tween()
 	tw.tween_interval(0.05)
 	tw.tween_callback(mi.queue_free)
+
+## 爆炸：火球、閃光、往外噴的火花與碎屑、一團黑煙
+static func explosion(pos: Vector3) -> void:
+	if not _ok():
+		return
+	var ball := MeshInstance3D.new()
+	ball.mesh = _flash_mesh
+	ball.material_override = _flash_mat
+	ball.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root.add_child(ball)
+	ball.global_position = pos + Vector3(0, 0.5, 0)
+	ball.scale = Vector3.ONE * 2.0
+	var tw := ball.create_tween()
+	tw.tween_property(ball, "scale", Vector3.ONE * 7.5, 0.16)
+	tw.tween_property(ball, "scale", Vector3.ONE * 0.1, 0.12)
+	tw.tween_callback(ball.queue_free)
+	_light(pos + Vector3(0, 0.8, 0), Color(1.0, 0.7, 0.35), 9.0, 18.0, 0.35)
+	_burst(pos + Vector3(0, 0.2, 0), Vector3.UP, Color(1.0, 0.75, 0.3), 26, 15.0, 0.55, Vector3(0, -14.0, 0), 0.06, 0.16, 85.0)
+	_burst(pos + Vector3(0, 0.2, 0), Vector3.UP, Color(0.3, 0.27, 0.22), 18, 8.0, 0.9, Vector3(0, -12.0, 0), 0.08, 0.2, 80.0)
+	_burst(pos + Vector3(0, 0.6, 0), Vector3.UP, Color(0.16, 0.15, 0.14), 14, 3.2, 2.2, Vector3(0, 1.2, 0), 1.0, 2.4, 70.0)
+
+
+## 閃光彈：一瞬間的強烈白光
+static func flash_burst(pos: Vector3) -> void:
+	if not _ok():
+		return
+	var ball := MeshInstance3D.new()
+	ball.mesh = _flash_mesh
+	ball.material_override = _white_flash()
+	ball.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root.add_child(ball)
+	ball.global_position = pos + Vector3(0, 0.3, 0)
+	ball.scale = Vector3.ONE * 3.0
+	var tw := ball.create_tween()
+	tw.tween_property(ball, "scale", Vector3.ONE * 16.0, 0.08)
+	tw.tween_property(ball, "scale", Vector3.ONE * 0.1, 0.22)
+	tw.tween_callback(ball.queue_free)
+	_light(pos + Vector3(0, 0.6, 0), Color(1, 1, 1), 16.0, 30.0, 0.3)
+	_burst(pos + Vector3(0, 0.2, 0), Vector3.UP, Color(1, 1, 0.9), 16, 9.0, 0.35, Vector3(0, -9.0, 0), 0.04, 0.09, 85.0)
+
+
+static func _white_flash() -> StandardMaterial3D:
+	if _white_mat == null:
+		_white_mat = flash_material()
+		var tex: GradientTexture2D = _white_mat.albedo_texture
+		tex.gradient.set_color(0, Color(1, 1, 1, 1))
+		tex.gradient.set_color(1, Color(1, 1, 1, 0.85))
+		tex.gradient.set_color(2, Color(0.8, 0.9, 1.0, 0.0))
+		_white_mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+		_white_mat.billboard_keep_scale = true
+	return _white_mat
+
+
+## 一盞很快熄掉的燈（爆炸、閃光彈照亮周圍）
+static func _light(pos: Vector3, color: Color, energy: float, reach: float, life: float) -> void:
+	var l := OmniLight3D.new()
+	l.light_color = color
+	l.light_energy = energy
+	l.omni_range = reach
+	root.add_child(l)
+	l.global_position = pos
+	var tw := l.create_tween()
+	tw.tween_property(l, "light_energy", 0.0, life)
+	tw.tween_callback(l.queue_free)

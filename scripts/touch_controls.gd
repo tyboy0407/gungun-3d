@@ -40,6 +40,8 @@ func _layout() -> void:
 		{"id": "bandage", "pos": Vector2(w - 400, h - 180), "r": 40.0, "label": "繃帶"},
 		{"id": "exec", "pos": Vector2(w - 215, h - 340), "r": 48.0, "label": "處決"},
 		{"id": "light", "pos": Vector2(w - 68, h - 412), "r": 34.0, "label": "燈"},
+		{"id": "nade", "pos": Vector2(w - 410, h - 285), "r": 40.0, "label": "投擲"},
+		{"id": "nade_next", "pos": Vector2(w - 498, h - 238), "r": 30.0, "label": "換"},
 	]
 	var count := 5
 	if player != null and not player.weapons.data.is_empty():
@@ -105,6 +107,15 @@ func _usable(id: String) -> bool:
 	if id == "light":
 		# 目前拿的槍有裝手電筒才出現
 		return player.weapons.has_torch()
+	if id == "nade":
+		return player.grenade_total() > 0
+	if id == "nade_next":
+		# 身上有兩種以上的投擲物才需要切換
+		var kinds := 0
+		for k in Grenade.ORDER:
+			if player.grenade_count(k) > 0:
+				kinds += 1
+		return kinds >= 2
 	if id.length() == 2 and id.begins_with("w"):
 		# 還沒買的槍不顯示切換按鈕
 		return player.weapons.owned[int(id.substr(1))]
@@ -164,6 +175,10 @@ func _button_down(id: String) -> void:
 			player.try_execute()
 		"light":
 			player.weapons.toggle_light()
+		"nade":
+			player.throw_grenade()
+		"nade_next":
+			player.next_grenade()
 		_:
 			if id.begins_with("w"):
 				player.weapons.switch_to(int(id.substr(1)))
@@ -251,6 +266,19 @@ func _draw() -> void:
 				fill = Color(1, 1, 1, 0.3)
 		draw_circle(pos, rad, fill)
 		draw_arc(pos, rad, 0.0, TAU, 36, Color(1, 1, 1, 0.55), 2.0)
+		if id == "nade":
+			# 兩行：種類與剩餘數量
+			var kind := player.grenade_sel
+			if player.grenade_count(kind) <= 0:
+				for k in Grenade.ORDER:
+					if player.grenade_count(k) > 0:
+						kind = k
+						break
+			draw_string(font, pos + Vector2(-rad, -3.0), Grenade.KINDS[kind]["name"], HORIZONTAL_ALIGNMENT_CENTER,
+				rad * 2.0, 15, Color(1, 1, 1, 0.92))
+			draw_string(font, pos + Vector2(-rad, 17.0), "×%d" % player.grenade_count(kind), HORIZONTAL_ALIGNMENT_CENTER,
+				rad * 2.0, 16, Color(1.0, 0.8, 0.4, 0.95))
+			continue
 		var fs := 22 if rad > 50.0 else 17
 		draw_string(font, pos + Vector2(-rad, fs * 0.36), label, HORIZONTAL_ALIGNMENT_CENTER, rad * 2.0, fs,
 			Color(1, 1, 1, 0.92))

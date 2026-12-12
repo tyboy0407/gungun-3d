@@ -49,10 +49,10 @@ joypads/ignore_joypad_on_unfocused_application=true
 
 [rendering]
 
-limits/opengl/max_lights_per_object=16
 rendering_device/driver.windows="d3d12"
 renderer/rendering_method="gl_compatibility"
 renderer/rendering_method.mobile="gl_compatibility"
 textures/vram_compression/import_etc2_astc=true
 lights_and_shadows/multi_bounce_occlusion/enabled=true
 anti_aliasing/quality/msaa_3d=1
+limits/opengl/max_lights_per_object=16

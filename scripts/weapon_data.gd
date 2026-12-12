@@ -256,7 +256,7 @@ static func all() -> Array[WeaponData]:
 	k.spread_max = 0.0
 	k.kick_z = 0.0
 	k.kick_rot = 0.0
-	k.view_pos = Vector3(0.2, -0.2, -0.5)
+	k.view_pos = Vector3(0.19, -0.19, -0.43)
 	k.sound = "swing"
 	k.noise_radius = 0.0
 	k.draw_time = 0.22

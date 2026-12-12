@@ -10,6 +10,8 @@ signal damaged(from_pos: Vector3)
 signal bandaged(amount: int)
 ## 處決了一名敵人
 signal executed(enemy: Enemy)
+## 被閃光彈閃到（strength 0~1）
+signal blinded(strength: float)
 
 ## 繃帶：包紮需要的時間（秒）與回復的生命
 const BANDAGE_TIME := 2.5
@@ -24,6 +26,10 @@ const STEP_NOISE := 12.0
 const LAND_NOISE := 10.0
 ## 移動速度超過這個值才算「跑」，會發出腳步聲（靜步 2.8、蹲走 2.3 都低於它）
 const STEP_SPEED := 3.4
+## 投擲物：出手速度（公尺／秒）、往上多帶的速度、兩次投擲的間隔（秒）
+const THROW_SPEED := 17.0
+const THROW_LIFT := 3.2
+const THROW_COOLDOWN := 0.9
 
 const EYE_STAND := 1.62
 const EYE_CROUCH := 1.05
@@ -63,8 +69,16 @@ var executing := false
 ## 夜晚的戰鬥（由 Game 設定）。夜裡敵人看不遠，除非玩家被照亮。
 var night := false
 var level: Level
+## 身上的投擲物 {"frag": 數量, "flash": …, "smoke": …} 與目前選的種類
+var grenades: Dictionary = {}
+var grenade_sel := "frag"
+var grenades_thrown := 0
 
 var _reveal_t := 0.0
+var _throw_cd := 0.0
+## 按下投擲後，手揮到一半才真的出手
+var _throw_wait := -1.0
+var _throw_kind := ""
 
 var _bandage_t := 0.0
 var _exec_t := 0.0
@@ -134,6 +148,10 @@ func _unhandled_input(event: InputEvent) -> void:
 		add_look(rel.x * mouse_sens * sens_scale, rel.y * mouse_sens * sens_scale)
 	elif event.is_action_pressed("bandage"):
 		use_bandage()
+	elif event.is_action_pressed("grenade"):
+		throw_grenade()
+	elif event.is_action_pressed("grenade_next"):
+		next_grenade()
 	elif event.is_action_pressed("interact"):
 		try_execute()
 
@@ -155,6 +173,88 @@ func lit() -> bool:
 	if weapons.torch_on() or _reveal_t > 0.0:
 		return true
 	return level != null and level.lit_at(global_position)
+
+
+# ---------------------------------------------------------------- 投擲物
+
+func grenade_count(kind: String) -> int:
+	return int(grenades.get(kind, 0))
+
+
+func grenade_total() -> int:
+	var total := 0
+	for k in Grenade.ORDER:
+		total += grenade_count(k)
+	return total
+
+
+## 換下一種還有存量的投擲物
+func next_grenade() -> void:
+	var i := Grenade.ORDER.find(grenade_sel)
+	for step in Grenade.ORDER.size():
+		i = (i + 1) % Grenade.ORDER.size()
+		if grenade_count(Grenade.ORDER[i]) > 0:
+			if Grenade.ORDER[i] != grenade_sel:
+				grenade_sel = Grenade.ORDER[i]
+				Sfx.play("click", -8.0, 1.3)
+			return
+
+
+## 丟出目前選的投擲物。成功開始投擲回傳 true。
+func throw_grenade() -> bool:
+	if not alive or not input_enabled or busy() or _throw_cd > 0.0 or _throw_wait >= 0.0:
+		return false
+	if grenade_count(grenade_sel) <= 0:
+		next_grenade()
+		if grenade_count(grenade_sel) <= 0:
+			return false
+	_throw_kind = grenade_sel
+	_throw_wait = 0.2
+	_throw_cd = THROW_COOLDOWN
+	weapons.throw_anim()
+	Sfx.play("pin", -5.0)
+	return true
+
+
+func _update_throw(delta: float) -> void:
+	_throw_cd = maxf(_throw_cd - delta, 0.0)
+	if _throw_wait < 0.0:
+		return
+	_throw_wait -= delta
+	if _throw_wait > 0.0:
+		return
+	_throw_wait = -1.0
+	if not alive or grenade_count(_throw_kind) <= 0:
+		return
+	grenades[_throw_kind] = grenade_count(_throw_kind) - 1
+	grenades_thrown += 1
+	var aim := cam.global_basis
+	var from := cam.global_position - aim.z * 0.45 + aim.x * 0.18 - aim.y * 0.12
+	# 手不能伸進牆裡：前面太近有牆就從眼前出手
+	var space := get_world_3d().direct_space_state
+	if not space.intersect_ray(PhysicsRayQueryParameters3D.create(cam.global_position, from, 1)).is_empty():
+		from = cam.global_position - aim.y * 0.1
+	var vel := -aim.z * THROW_SPEED + Vector3.UP * THROW_LIFT + Vector3(velocity.x, 0.0, velocity.z) * 0.6
+	Grenade.throw(get_parent(), _throw_kind, from, vel, self)
+	Sfx.play("swing", -9.0, 1.2)
+	if grenade_count(grenade_sel) <= 0:
+		next_grenade()
+
+
+## 爆炸的震動（amount 0~1）
+func shake(amount: float) -> void:
+	if amount <= 0.0:
+		return
+	_roll += randf_range(-0.12, 0.12) * amount
+	_land_dip = maxf(_land_dip, 0.1 * amount)
+
+
+## 被閃光彈閃到：通知 HUD 把畫面閃白
+func flashed(strength: float) -> void:
+	if strength <= 0.03 or not alive:
+		return
+	blinded.emit(clampf(strength, 0.0, 1.0))
+	Sfx.play("ring", -8.0 + strength * 6.0)
 
 
 # ---------------------------------------------------------------- 繃帶
@@ -331,6 +431,7 @@ func _process(delta: float) -> void:
 func _physics_process(delta: float) -> void:
 	_reveal_t = maxf(_reveal_t - delta, 0.0)
 	_update_bandage(delta)
+	_update_throw(delta)
 	if executing:
 		_update_execution(delta)
 		velocity = Vector3.ZERO

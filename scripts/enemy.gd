@@ -32,6 +32,16 @@ const NIGHT_SIGHT_COMBAT := 0.6
 ## 玩家手電筒的光束照到還沒發現他的敵人：多遠以內、偏離光束中心幾度以內會被注意到
 const BEAM_RANGE := 24.0
 const BEAM_ANGLE := 14.0
+## 手榴彈：帶著手榴彈的步槍兵比例、丟的距離範圍（公尺）、全體共用的冷卻時間（秒）
+const GRENADE_CHANCE := 0.22
+const GRENADE_MIN := 8.0
+const GRENADE_MAX := 26.0
+const GRENADE_CD_MIN := 11.0
+const GRENADE_CD_MAX := 17.0
+## 垂降（直升機突襲）時往下滑的速度（公尺／秒）
+const RAPPEL_SPEED := 5.5
+## 離玩家超過這個距離、還在巡邏的敵人，每三個物理幀才更新一次（大型地圖省效能）
+const FAR_DIST := 55.0
 
 ## 各兵種的數值。想調難度改這裡：dmg 傷害、sigma 瞄準誤差（度，越大越不準）、react 反應時間。
 const KINDS := {
@@ -59,6 +69,8 @@ const KINDS := {
 }
 
 static var _mat_cache: Dictionary = {}
+## 所有敵人共用：距離下一顆手榴彈還要多久（由 Game 每幀遞減，免得手榴彈滿天飛）
+static var grenade_cd := 0.0
 
 var kind := "rifle"
 var stationary := false
@@ -79,6 +91,8 @@ var mode: Mode = Mode.OPEN
 ## 夜晚的戰鬥、這名敵人有沒有帶手電筒（由 Game 在生成時設定）
 var night := false
 var torch := false
+## 身上的手榴彈數量（由 Game 在生成時決定，只有少數步槍兵有）
+var grenades := 0
 
 var _cfg: Dictionary = {}
 var _nav: NavigationAgent3D
@@ -144,6 +158,15 @@ var _torch_lens: MeshInstance3D
 ## 夜裡這一刻玩家是不是被照亮、玩家的手電筒有沒有照到自己
 var _player_lit := true
 var _in_beam := false
+## 被閃光彈閃到：這段時間看不見、站在原地
+var _blind_t := 0.0
+var _blind_src := Vector3.ZERO
+var _nade_try := 0.0
+## 正在從直升機垂降，要降到的高度
+var _rappel := false
+var _rappel_y := 0.0
+var _far_skip := 0
+var _far_dt := 0.0
 
 
 func setup(p_kind: String, p_stationary: bool, points: Array[Vector3]) -> void:
@@ -260,6 +283,10 @@ func _build_model() -> void:
 	_gun.position = Vector3(0.1, -0.2, -0.28)
 	_upper.add_child(_gun)
 	_muzzle = _gun.get_node("Muzzle")
+	# 槍的小零件不投影：敵人一多，影子的繪製量會很可觀
+	for part in _gun.find_children("*", "MeshInstance3D", true, false):
+		var mi: MeshInstance3D = part
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 
 	if torch:
 		# 槍上的手電筒：光束跟著槍口走
@@ -332,9 +359,36 @@ func radar_visible() -> bool:
 	return state == St.COMBAT or _radar_t > 0.0
 
 
-## 還沒發現玩家（巡邏中，或只是聽到聲音在查看）
+## 還沒發現玩家（巡邏中，或只是聽到聲音在查看），或是被閃光彈閃到看不見
 func is_unaware() -> bool:
-	return state == St.PATROL or state == St.ALERT
+	return state == St.PATROL or state == St.ALERT or _blind_t > 0.0
+
+
+## 被閃光彈閃到：t 秒內看不見也不能行動，pos 是閃光的位置（回神後會去查看）
+func blind(t: float, pos: Vector3) -> void:
+	if state == St.DEAD or _held or _rappel:
+		return
+	_blind_t = maxf(_blind_t, t)
+	_blind_src = pos
+	_sees = false
+	_set_laser(false, Vector3.ZERO)
+	if state == St.COMBAT and mode == Mode.PEEK:
+		mode = Mode.HIDE
+
+
+func is_blind() -> bool:
+	return _blind_t > 0.0
+
+
+## 從直升機垂降：沿著繩子滑到 ground_y，落地後往玩家的方向搜索
+func start_rappel(ground_y: float) -> void:
+	_rappel = true
+	_rappel_y = ground_y
+	velocity = Vector3.ZERO
+
+
+func is_rappelling() -> bool:
+	return _rappel
 
 
 ## pos 是否在這個敵人的背後
@@ -466,6 +520,44 @@ func _physics_process(delta: float) -> void:
 			_enter_combat()
 		return
 
+	if _rappel:
+		# 垂降中：只會沿著繩子往下滑，落地後朝玩家大概的位置搜索
+		velocity = Vector3.ZERO
+		global_position.y = move_toward(global_position.y, _rappel_y, RAPPEL_SPEED * delta)
+		_moving = false
+		_animate(delta)
+		if global_position.y <= _rappel_y + 0.01:
+			_rappel = false
+			alert_to(player.global_position + Vector3(randf_range(-3.0, 3.0), 0, randf_range(-3.0, 3.0)))
+		return
+
+	if _blind_t > 0.0:
+		# 被閃到：摀著眼睛站在原地，什麼都做不了
+		_blind_t -= delta
+		_sees = false
+		_moving = false
+		_crouch = false
+		_stop(delta)
+		if is_on_floor():
+			velocity.y = -0.5
+		else:
+			velocity.y -= 15.0 * delta
+		move_and_slide()
+		_animate(delta)
+		if _blind_t <= 0.0 and state != St.COMBAT:
+			alert_to(_blind_src)
+		return
+
+	# 很遠又還在巡邏：三幀更新一次，移動量照補（看起來一樣，但省下三分之二的運算）
+	var far := state == St.PATROL and _dist > FAR_DIST and _dist < 900.0 and not _sees
+	if far:
+		_far_dt += delta
+		_far_skip = (_far_skip + 1) % 3
+		if _far_skip != 0:
+			return
+		delta = _far_dt
+	_far_dt = 0.0
+
 	_think -= delta
 	if _think <= 0.0:
 		_think = 0.12
@@ -486,7 +578,14 @@ func _physics_process(delta: float) -> void:
 		velocity.y = -0.5
 	else:
 		velocity.y -= 15.0 * delta
-	move_and_slide()
+	if far:
+		# move_and_slide 只會走一個物理幀的距離，所以把水平速度乘回三倍
+		var keep := velocity
+		velocity = Vector3(keep.x * 3.0, keep.y, keep.z * 3.0)
+		move_and_slide()
+		velocity = Vector3(keep.x, velocity.y, keep.z)
+	else:
+		move_and_slide()
 	_animate(delta)
 
 
@@ -528,7 +627,8 @@ func _perceive() -> void:
 			limit = 110.0
 		if fwd.angle_to(flat) > deg_to_rad(limit):
 			return
-	if not _blocked(space, eye, target):
+	# 中間隔著牆或煙霧就看不到
+	if not _blocked(space, eye, target) and not Grenade.smoke_blocks(eye, target):
 		_sees = true
 
 
@@ -653,6 +753,8 @@ func _combat(delta: float) -> void:
 	if _laser != null:
 		_set_laser(_sees and _crouch_k < 0.3,
 			player.global_position + Vector3(0, 0.8 if player.crouching else 1.2, 0))
+	if grenades > 0:
+		_try_grenade(delta)
 
 	match mode:
 		Mode.HEAL:
@@ -668,6 +770,38 @@ func _combat(delta: float) -> void:
 				_combat_still(delta)
 			else:
 				_combat_open(delta)
+
+
+## 玩家躲著不出來時，往最後看到他的位置丟一顆手榴彈逼他移動
+func _try_grenade(delta: float) -> void:
+	_nade_try -= delta
+	if _nade_try > 0.0 or grenade_cd > 0.0 or mode == Mode.HEAL or mode == Mode.TO_COVER:
+		return
+	_nade_try = 1.0
+	if _sees or _lost_t < 2.2 or _lost_t > 10.0:
+		return
+	var to := _flat(_last_known - global_position)
+	var d := to.length()
+	if d < GRENADE_MIN or d > GRENADE_MAX:
+		return
+	var from := global_position + Vector3(0, 1.7, 0) + to.normalized() * 0.45
+	var flight := clampf(d / 11.0, 0.9, 1.9)
+	var grav := Vector3(0, -float(ProjectSettings.get_setting("physics/3d/default_gravity", 9.8)), 0)
+	var vel := (_last_known + Vector3(0, 0.3, 0) - from) / flight - grav * flight * 0.5
+	# 拋物線上不能有東西擋著（最後一小段落地不算）
+	var space := get_world_3d().direct_space_state
+	var prev := from
+	for k in range(1, 8):
+		var t := flight * k / 8.0
+		var p := from + vel * t + grav * t * t * 0.5
+		if _blocked(space, prev, p):
+			return
+		prev = p
+	grenades -= 1
+	grenade_cd = randf_range(GRENADE_CD_MIN, GRENADE_CD_MAX)
+	_flinch = 0.25
+	Grenade.throw(get_parent(), "frag", from, vel, player, true, flight + 1.7)
+	Sfx.play_at("pin", from, 3.0)
 
 
 ## 看得到玩家、反應時間過了、槍口也對準了才開槍
@@ -766,6 +900,11 @@ func _combat_to_cover(delta: float) -> void:
 		else:
 			mode = Mode.HIDE
 			_mode_t = randf_range(0.5, 1.4)
+	elif _want_heal and _lost_t > 2.0:
+		# 受傷要包紮、玩家又已經看不到我：不用硬跑到掩體，原地包紮
+		# （大型地圖上掩體可能要繞很遠的路才到得了）
+		_cover_ok = false
+		_start_heal()
 	elif _mode_t <= 0.0:
 		mode = Mode.OPEN
 		_cover_ok = false
@@ -1129,6 +1268,12 @@ func _animate(delta: float) -> void:
 		# 被從背後壓制：身體後仰、雙手亂揮
 		pitch = 0.6 + sin(_held_t * 26.0) * 0.25
 		lean = -0.2
+	elif _blind_t > 0.0:
+		# 被閃到：槍垂下來、彎著腰搖搖晃晃
+		pitch = -1.0 + sin(_blind_t * 7.0) * 0.12
+		lean = 0.28
+	elif _rappel:
+		pitch = -0.25
 	elif state == St.COMBAT and mode == Mode.HEAL:
 		pitch = -0.95
 	elif state == St.COMBAT and player != null:
@@ -1139,7 +1284,9 @@ func _animate(delta: float) -> void:
 		pitch = -0.07 if _torch_light != null else -0.35
 	_upper.rotation.x = lerpf(_upper.rotation.x, pitch, 1.0 - exp(-8.0 * delta))
 	_model.rotation.x = lerpf(_model.rotation.x, lean, 1.0 - exp(-12.0 * delta))
-	if _flinch > 0.0:
+	if _blind_t > 0.0:
+		_model.rotation.z = sin(_blind_t * 5.0) * 0.07
+	elif _flinch > 0.0:
 		_model.rotation.z = sin(_flinch * 30.0) * 0.04
 	else:
 		_model.rotation.z = 0.0
@@ -1158,7 +1305,13 @@ func _die(headshot: bool, dir: Vector3) -> void:
 	_set_laser(false, Vector3.ZERO)
 	_held = false
 	_cover_ok = false
+	_blind_t = 0.0
 	_bandage_mesh.visible = false
+	if _rappel:
+		# 垂降途中被打死：直接摔到地上
+		_rappel = false
+		var drop := create_tween()
+		drop.tween_property(self, "global_position:y", _rappel_y, 0.45).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
 	if _torch_light != null:
 		_torch_light.visible = false
 		GunBuilder.set_torch_lens(_torch_lens, false)

@@ -345,6 +345,32 @@ static func mat(name: String) -> StandardMaterial3D:
 			m.albedo_color = Color(0.3, 0.2, 0.14)
 			m.metallic = 0.3
 			m.roughness = 0.8
+		# ---- 大型地圖（廢墟都市 / 山城要塞）用 ----
+		"ruin_a":
+			m.albedo_texture = _texture("plaster", Color(0.46, 0.45, 0.43))
+			tri = 0.2
+		"ruin_b":
+			m.albedo_texture = _texture("brick", Color(0.4, 0.33, 0.29))
+			tri = 0.45
+		"soot":
+			m.albedo_texture = _texture("plaster", Color(0.24, 0.23, 0.22))
+			tri = 0.2
+			m.roughness = 1.0
+		"ash":
+			m.albedo_texture = _texture("sand", Color(0.33, 0.32, 0.31))
+			tri = 0.2
+		"castle":
+			m.albedo_texture = _texture("brick", Color(0.55, 0.53, 0.49))
+			tri = 0.3
+			m.roughness = 1.0
+		"castle_dark":
+			m.albedo_texture = _texture("brick", Color(0.4, 0.39, 0.37))
+			tri = 0.3
+			m.roughness = 1.0
+		"banner":
+			m.albedo_color = Color(0.5, 0.12, 0.1)
+			m.roughness = 1.0
+			m.cull_mode = BaseMaterial3D.CULL_DISABLED
 		"glow":
 			m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 			m.albedo_color = Color(1.0, 0.92, 0.7)

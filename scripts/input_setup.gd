@@ -22,6 +22,8 @@ static func ensure() -> void:
 	_keys("bandage", [KEY_Q])
 	_keys("interact", [KEY_E])
 	_keys("flashlight", [KEY_F])
+	_keys("grenade", [KEY_G])
+	_keys("grenade_next", [KEY_T])
 	_keys("pause", [KEY_ESCAPE, KEY_P])
 	_keys("fire", [])
 	_keys("aim", [])

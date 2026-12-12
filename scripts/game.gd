@@ -26,6 +26,11 @@ var elapsed := 0.0
 var kills := 0
 var headshot_kills := 0
 var sensitivity := 1.0
+## 突襲事件：這一場要垂降的人數（0 = 沒有）、狀態（0 還沒來、1 進行中或已結束）、觸發的時間
+var raid_count := 0
+var raid_started := false
+var _raid_at := 0.0
+var _raider_n := 0
 
 var _force_touch := false
 var _autotest_dir := ""
@@ -72,10 +77,23 @@ func _ready() -> void:
 	player.level = level
 	player.speed_scale = float(cfg["speed"])
 	player.bandages = int(cfg.get("bandages", 0))
+	# 這一場帶的投擲物
+	Grenade.reset()
+	Enemy.grenade_cd = randf_range(8.0, 14.0)
+	var carried: Dictionary = cfg.get("grenades", {})
+	for k in Grenade.ORDER:
+		player.grenades[k] = int(carried.get(k, 0))
+	for k in Grenade.ORDER:
+		if player.grenade_count(k) > 0:
+			player.grenade_sel = k
+			break
 	player.died.connect(_on_player_died)
 	player.bandaged.connect(_on_bandaged)
 
 	_spawn_enemies()
+	# 突襲：開打一陣子之後（或守軍被打掉大半時）直升機才會來
+	raid_count = int(cfg.get("raid", 0))
+	_raid_at = randf_range(22.0, 48.0)
 	_build_ui()
 	set_sensitivity(sensitivity, false)
 
@@ -95,6 +113,7 @@ func _spawn_enemies() -> void:
 	var want := int(cfg["count"])
 	var night := level.is_night()
 	var torches := 0
+	var nades := 0
 	for s in level.spawns:
 		if enemies_total >= want:
 			break
@@ -116,6 +135,10 @@ func _spawn_enemies() -> void:
 		# 有些敵人身上帶著繃帶，生命過低時會躲起來包紮
 		if randf() < float(cfg.get("bandage_chance", 0.4)):
 			e.bandages = 1
+		# 少數步槍兵帶著一顆手榴彈：玩家躲著不出來時會丟過來
+		if str(s["kind"]) == "rifle" and nades < _grenadier_cap() and randf() < Enemy.GRENADE_CHANCE:
+			e.grenades = 1
+			nades += 1
 		# 夜晚：一部分巡邏的守軍會打著手電筒（定點的狙擊手不會，以免暴露位置）
 		e.night = night
 		if night and not bool(s["still"]) and torches < Enemy.MAX_TORCHES and randf() < Enemy.TORCH_CHANCE:
@@ -128,6 +151,116 @@ func _spawn_enemies() -> void:
 		e.died.connect(_on_enemy_died)
 		enemies_total += 1
 	enemies_alive = enemies_total
+
+
+## 這一場最多有幾個敵人帶手榴彈：一般邦國 2 個，大國 5 個
+func _grenadier_cap() -> int:
+	return 5 if bool(cfg.get("big", false)) else 2
+
+
+# ---------------------------------------------------------------- 突襲事件
+
+## 直升機來襲：選一個空降點，把增援算進守軍人數（全部殲滅才算贏）
+func start_raid() -> void:
+	if raid_started or raid_count <= 0:
+		return
+	raid_started = true
+	var drop := _pick_drop_point()
+	enemies_total += raid_count
+	enemies_alive += raid_count
+	var heli := Helicopter.new()
+	heli.name = "Helicopter"
+	heli.game = self
+	heli.count = raid_count
+	heli.drop_pos = drop
+	# 從離玩家比較遠的那一側飛進來
+	var away := Vector3(drop.x - player.global_position.x, 0, drop.z - player.global_position.z)
+	if away.length() < 1.0:
+		away = Vector3(0, 0, -1)
+	heli.dir = -away.normalized().rotated(Vector3.UP, randf_range(-0.5, 0.5))
+	world.add_child(heli)
+	hud.notify("突襲！敵方直升機正在垂降增援", 5.0)
+	hud.add_feed("突襲：%d 名增援垂降中" % raid_count, Hud.C_RED)
+	Sfx.play("headshot", -4.0, 0.6)
+
+
+## 找一個空降點：離玩家 20~42 公尺、頭上沒有東西、四周平坦，而且走得到玩家那裡
+func _pick_drop_point() -> Vector3:
+	var space := get_world_3d().direct_space_state
+	var nav := level.nav_region.get_navigation_map()
+	var lim := level.half - 5.0
+	var me := player.global_position
+	var best := Vector3(clampf(me.x, -lim, lim), 0.0, clampf(me.z - 24.0, -lim, lim))
+	var best_score := -INF
+	for i in 80:
+		var ang := randf() * TAU
+		var dist := randf_range(20.0, 42.0)
+		var p := Vector3(me.x + cos(ang) * dist, 0.0, me.z + sin(ang) * dist)
+		if absf(p.x) > lim or absf(p.z) > lim:
+			continue
+		var y := _ground_y(space, p)
+		if is_nan(y):
+			continue
+		# 四周 2.4 公尺內要一樣高（不能落在箱子、牆頭或斜坡上）
+		var flat := true
+		for off in [Vector3(2.4, 0, 0), Vector3(-2.4, 0, 0), Vector3(0, 0, 2.4), Vector3(0, 0, -2.4)]:
+			var o: Vector3 = off
+			var y2 := _ground_y(space, p + o)
+			if is_nan(y2) or absf(y2 - y) > 0.12:
+				flat = false
+				break
+		if not flat:
+			continue
+		p.y = y
+		# 必須在導航網格上，而且和玩家所在的區域連通（屋頂之類的孤島不行）
+		var on_nav := NavigationServer3D.map_get_closest_point(nav, p)
+		if on_nav.distance_to(p) > 0.8:
+			continue
+		var path := NavigationServer3D.map_get_path(nav, p, me, true)
+		if path.is_empty() or path[path.size() - 1].distance_to(me) > 3.0:
+			continue
+		# 盡量挑玩家看得到的地方（這樣才看得到垂降），距離適中
+		var seen := space.intersect_ray(PhysicsRayQueryParameters3D.create(
+			player.cam.global_position, p + Vector3(0, 8.0, 0), 1)).is_empty()
+		var score := (4.0 if seen else 0.0) - absf(dist - 30.0) * 0.1 + randf()
+		if score > best_score:
+			best_score = score
+			best = p
+	return best
+
+
+## 從高空往下打一條射線，回傳地面高度；沒打到東西回傳 NAN
+func _ground_y(space: PhysicsDirectSpaceState3D, p: Vector3) -> float:
+	var hit := space.intersect_ray(PhysicsRayQueryParameters3D.create(
+		Vector3(p.x, 70.0, p.z), Vector3(p.x, -2.0, p.z), 1))
+	if hit.is_empty():
+		return NAN
+	var n: Vector3 = hit["normal"]
+	if n.y < 0.95:
+		return NAN
+	var hp: Vector3 = hit["position"]
+	return hp.y
+
+
+## 直升機放下一名增援：從繩索頂端垂降到地面
+func spawn_raider(kind: String, start: Vector3, ground_y: float) -> void:
+	var e := Enemy.new()
+	_raider_n += 1
+	e.name = "Raider_%d" % _raider_n
+	var points: Array[Vector3] = [Vector3(start.x, ground_y, start.z)]
+	e.setup(kind, false, points)
+	e.hp_mult = float(cfg["hp_mult"])
+	e.dmg_mult = float(cfg["dmg_mult"])
+	e.sigma_mult = float(cfg["sigma_mult"])
+	e.night = level.is_night()
+	e.player = player
+	world.add_child(e)
+	e.global_position = start
+	# 面向玩家
+	var to := player.global_position - start
+	e.rotation.y = atan2(-to.x, -to.z)
+	e.start_rappel(ground_y)
+	e.died.connect(_on_enemy_died)
 
 
 func _build_ui() -> void:
@@ -269,6 +402,12 @@ func retreat() -> void:
 func _process(delta: float) -> void:
 	if state == GS.PLAYING:
 		elapsed += delta
+		Enemy.grenade_cd = maxf(Enemy.grenade_cd - delta, 0.0)
+		if raid_count > 0 and not raid_started and player.alive:
+			# 時間到了，或守軍只剩不到四成（至少要先開打幾秒）
+			var few := elapsed > 6.0 and enemies_alive <= maxi(2, int(ceil(enemies_total * 0.4)))
+			if elapsed >= _raid_at or few:
+				start_raid()
 
 
 func _on_enemy_died(enemy: Enemy, headshot: bool) -> void:
@@ -278,6 +417,8 @@ func _on_enemy_died(enemy: Enemy, headshot: bool) -> void:
 		hud.add_feed("處決  %s" % enemy.label, Hud.C_ACCENT)
 	elif enemy.death_cause == "knife":
 		hud.add_feed("刀殺  %s" % enemy.label, Hud.C_ACCENT)
+	elif enemy.death_cause == "grenade":
+		hud.add_feed("炸死  %s" % enemy.label, Hud.C_ACCENT)
 	elif headshot:
 		headshot_kills += 1
 		hud.add_feed("爆頭擊殺  %s" % enemy.label, Hud.C_ACCENT)

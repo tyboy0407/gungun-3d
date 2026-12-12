@@ -36,6 +36,15 @@ func _ready() -> void:
 	_streams["swing"] = _whoosh(0.2, 0.35, 0.55)
 	_streams["stab"] = _thump(0.16, 160.0, 0.95, 0.7)
 	_streams["bandage"] = _whoosh(0.55, 0.12, 0.4)
+	# 投擲物與直升機
+	_streams["explosion"] = _shot(1.5, 3.0, 70.0, 0.1, 1.0)
+	_streams["flashbang"] = _shot(0.5, 11.0, 260.0, 0.7, 1.0)
+	_streams["ring"] = _tone([4300.0], 2.6, 1.3, 0.22)
+	_streams["hiss"] = _whoosh(1.8, 0.55, 0.3)
+	_streams["pin"] = _click(0.06, 3100.0, 0.55)
+	_streams["bounce"] = _click(0.06, 620.0, 0.6)
+	_streams["beep"] = _tone([2100.0], 0.07, 22.0, 0.4)
+	_streams["heli"] = _rotor()
 
 	for i in 12:
 		var p := AudioStreamPlayer.new()
@@ -75,7 +84,37 @@ func play_at(sound: String, pos: Vector3, volume_db := 0.0, pitch := 1.0) -> voi
 	p.play()
 
 
+## 取得合成好的音效（給需要自己控制播放器的東西用，例如直升機的引擎聲）
+func stream(sound: String) -> AudioStream:
+	return _streams.get(sound)
+
+
 # ---------------------------------------------------------------- 合成
+
+## 直升機旋翼：每秒 12 下的低頻拍擊聲加上引擎的嘶嘶聲，可以無縫循環
+func _rotor() -> AudioStreamWAV:
+	var dur := 1.0
+	var n := int(dur * RATE)
+	var data := PackedByteArray()
+	data.resize(n * 2)
+	var lpv := 0.0
+	var hiss := 0.0
+	for i in n:
+		var t := float(i) / RATE
+		var noise := _rng.randf_range(-1.0, 1.0)
+		var beat := fposmod(t * 12.0, 1.0)
+		var env := exp(-beat * 7.0)
+		lpv += (noise - lpv) * 0.08
+		hiss += (noise - hiss) * 0.5
+		var s := lpv * env * 4.0 + sin(TAU * 58.0 * t) * env * 0.5 + hiss * 0.1 + sin(TAU * 230.0 * t) * 0.05
+		data.encode_s16(i * 2, int(clampf(s, -1.0, 1.0) * 26000.0))
+	var w := _wav(data)
+	w.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	w.loop_begin = 0
+	w.loop_end = n
+	return w
+
+
 
 func _wav(data: PackedByteArray) -> AudioStreamWAV:
 	var w := AudioStreamWAV.new()

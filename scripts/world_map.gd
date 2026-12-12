@@ -196,7 +196,7 @@ func _refresh() -> void:
 	_clock.add_theme_color_override("font_color", COL_NIGHT if Campaign.is_night() else COL_DAY)
 	_hp.text = "生命 %d" % Campaign.hp
 	_hp.add_theme_color_override("font_color", _hp_color())
-	_gold.text = "金幣 %d　繃帶 %d" % [Campaign.gold, Campaign.bandages]
+	_gold.text = "金幣 %d　繃帶 %d　投擲物 %d" % [Campaign.gold, Campaign.bandages, Campaign.grenade_total()]
 	_sat.text ="飽食度 %d（%s）" % [Campaign.satiety, hunger["label"]]
 	_sat.add_theme_color_override("font_color", hunger["color"])
 	_sat_bar.value = Campaign.satiety
@@ -256,6 +256,12 @@ func _refresh_info() -> void:
 			if bool(Campaign.lights.get(d.id, false)):
 				ammo += "　·　手電筒"
 			_info.add_child(_row(d.display_name, ammo))
+		var nades := ""
+		for k in Grenade.ORDER:
+			if Campaign.grenade_count(k) > 0:
+				nades += "%s ×%d　" % [Grenade.KINDS[k]["name"], Campaign.grenade_count(k)]
+		_info.add_child(_row("投擲物", nades.strip_edges() if nades != "" else "沒有（補給站可以買）",
+			UiKit.C_MAIN if nades != "" else UiKit.C_DIM))
 		_info.add_child(_row("累計擊殺", str(Campaign.kills_total)))
 		var tip := UiKit.label("點選地圖上的邦國查看情報。只能進攻與己方領土相鄰的邦國。", 16, UiKit.C_DIM, true)
 		_info.add_child(tip)
@@ -271,6 +277,8 @@ func _refresh_info() -> void:
 	if night:
 		_info.add_child(_row("夜戰", "敵人看不遠，部分守軍打著手電筒巡邏", COL_NIGHT))
 	_info.add_child(_row("守軍", "%d 人　·　強度 %s" % [n["count"], tier["label"]]))
+	if bool(n.get("big", false)):
+		_info.add_child(_row("大國", "地圖特別大、守軍特別多，建議帶滿子彈、繃帶與投擲物", UiKit.C_ACCENT))
 	_info.add_child(_row("佔領獎勵", "金幣 %d ＋ 擊殺獎金" % n["reward"], UiKit.C_ACCENT))
 	_info.add_child(_row("繳獲糧食", "飽食度 +%d" % n["loot"], UiKit.C_GREEN))
 	_info.add_child(_row("行軍消耗", "飽食度 -%d" % n["march"]))
@@ -311,7 +319,8 @@ func _node_pos(n: Dictionary) -> Vector2:
 
 func _node_radius(id: String) -> float:
 	var base := minf(_canvas.size.x, _canvas.size.y) * 0.085
-	return base * (1.18 if id == "home" or id == "granary" else 1.0)
+	var big := id == "home" or id == "granary" or bool(Campaign.nation(id).get("big", false))
+	return base * (1.18 if big else 1.0)
 
 
 func _status_color(id: String) -> Color:
@@ -528,7 +537,7 @@ func show_intro(first: bool) -> void:
 		col.add_child(l)
 	var rules := UiKit.label(
 		"規則：每次出征都會消耗飽食度，越餓生命上限與移動速度越低。打贏可得金幣與糧食；" \
-		+ "金幣能在軍械庫買槍、補子彈、升級，或在補給站買食物與繃帶。" \
+		+ "金幣能在軍械庫買槍、補子彈、升級，或在補給站買食物、繃帶與投擲物（手榴彈、閃光彈、煙霧彈，一場最多帶 3 個）。" \
 		+ "子彈（包含手槍）用完要花錢補，打光就只剩小刀。生命值不會自己回復，受的傷會帶到下一場，" \
 		+ "要用繃帶或在補給站花錢治療。每出征一次，白天與夜晚就輪替一次；夜戰建議先替槍加裝手電筒。" \
 		+ "戰死則整個戰役從頭開始。",
@@ -705,6 +714,46 @@ func show_supply() -> void:
 	med.add_child(UiKit.label(
 		"繃帶：戰場上按 Q 包紮 %.1f 秒，回復 %d 生命。包紮時不能開槍、走得慢，先躲好再用。敵人不會掉治療包。" % [
 			Player.BANDAGE_TIME, Player.BANDAGE_HEAL], 15, UiKit.C_DIM, true))
+	# 下方：投擲物（三種加起來最多帶 GRENADE_MAX 個）
+	col.add_child(HSeparator.new())
+	var total := Campaign.grenade_total()
+	var head := HBoxContainer.new()
+	head.add_theme_constant_override("separation", 16)
+	head.add_child(UiKit.label("投擲物　攜帶 %d / %d" % [total, Campaign.GRENADE_MAX], 22,
+		UiKit.C_ACCENT if total >= Campaign.GRENADE_MAX else UiKit.C_MAIN))
+	var tip := UiKit.label("三種可以任意搭配。戰場上按 G 丟出、T 切換種類；沒用掉的會留到下一場。退回可拿回一半的錢。",
+		15, UiKit.C_DIM)
+	tip.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	head.add_child(tip)
+	col.add_child(head)
+	var nades := HBoxContainer.new()
+	nades.add_theme_constant_override("separation", 14)
+	col.add_child(nades)
+	var notes := {
+		"frag": "爆炸殺傷半徑 %d 公尺，離太近自己也會受傷" % int(Grenade.KINDS["frag"]["radius"]),
+		"flash": "閃瞎附近的敵人幾秒，正對著看自己也會白屏",
+		"smoke": "放出一團煙 %d 秒，敵人看不穿" % int(Grenade.KINDS["smoke"]["life"]),
+	}
+	for k in Grenade.ORDER:
+		var kind: String = k
+		var have := Campaign.grenade_count(kind)
+		var price: int = Campaign.GRENADE_PRICES[kind]
+		var box := VBoxContainer.new()
+		box.custom_minimum_size = Vector2(318, 0)
+		box.add_theme_constant_override("separation", 6)
+		var line := HBoxContainer.new()
+		line.add_theme_constant_override("separation", 6)
+		var buy := UiKit.button("%s ×%d　　金幣 %d" % [Grenade.KINDS[kind]["name"], have, price],
+			Campaign.buy_grenade.bind(kind), Vector2(228, 48), 18)
+		buy.disabled = total >= Campaign.GRENADE_MAX or Campaign.gold < price
+		line.add_child(buy)
+		var back := UiKit.button("退回 +%d" % Campaign.grenade_refund(kind), Campaign.sell_grenade.bind(kind),
+			Vector2(84, 48), 15)
+		back.disabled = have <= 0
+		line.add_child(back)
+		box.add_child(line)
+		box.add_child(UiKit.label(str(notes[kind]), 14, UiKit.C_DIM))
+		nades.add_child(box)
 	col.add_child(HSeparator.new())
 	col.add_child(_centered(UiKit.button("返回", close_modal, Vector2(220, 50))))
 
