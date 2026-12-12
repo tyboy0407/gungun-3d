@@ -1,6 +1,6 @@
 class_name GunBuilder
 extends RefCounted
-## 以基本幾何體組出四把槍的模型（槍口朝 -Z，原點在握把上方）。
+## 以基本幾何體組出四把槍與小刀的模型（槍口朝 -Z，原點在握把上方）。
 ## 第一人稱視角與敵人手上拿的槍共用同一套模型。
 ## 之後想換成正式模型：讓 build() 改為載入 .glb 場景，並保留名為 "Muzzle" 的節點即可。
 
@@ -39,6 +39,13 @@ static func mat(n: String) -> StandardMaterial3D:
 			m.albedo_color = Color(0.08, 0.2, 0.32)
 			m.metallic = 0.9
 			m.roughness = 0.1
+		"blade":
+			m.albedo_color = Color(0.74, 0.76, 0.78)
+			m.metallic = 0.75
+			m.roughness = 0.28
+		"cloth":
+			m.albedo_color = Color(0.9, 0.88, 0.8)
+			m.roughness = 0.95
 	_mats[n] = m
 	return m
 
@@ -54,6 +61,12 @@ static func build(id: String, viewmodel: bool) -> Node3D:
 			_rifle(root)
 		"sniper":
 			_sniper(root)
+		"knife":
+			_knife(root)
+		"grab":
+			_grab(root)
+		"bandage":
+			_bandage(root)
 		_:
 			_shotgun(root)
 	return root
@@ -124,6 +137,30 @@ static func _pistol(g: Node3D) -> void:
 	_muzzle(g, Vector3(0, 0.031, -0.15))
 	_arm(g, Vector3(0.0, -0.055, 0.04), Vector3(0.13, -0.2, 0.42))
 	_arm(g, Vector3(-0.035, -0.072, 0.03), Vector3(-0.3, -0.22, 0.32))
+
+
+# ---------------------------------------------------------------- 小刀、處決與包紮用的手
+
+static func _knife(g: Node3D) -> void:
+	_box(g, Vector3(0.008, 0.046, 0.24), Vector3(0, 0.016, -0.17), "blade")           # 刀身
+	_box(g, Vector3(0.008, 0.028, 0.07), Vector3(0, 0.006, -0.31), "blade", Vector3(-20, 0, 0))  # 刀尖
+	_box(g, Vector3(0.05, 0.062, 0.014), Vector3(0, 0.01, -0.044), "metal")           # 護手
+	_box(g, Vector3(0.03, 0.038, 0.12), Vector3(0, 0.004, 0.022), "poly")             # 握柄
+	_muzzle(g, Vector3(0, 0.016, -0.33))
+	_arm(g, Vector3(0.0, -0.03, 0.05), Vector3(0.1, -0.2, 0.45))
+
+
+## 處決時伸出去壓制敵人的左手
+static func _grab(g: Node3D) -> void:
+	_arm(g, Vector3.ZERO, Vector3(-0.2, -0.16, 0.5))
+
+
+## 包紮：兩隻手與一捲繃帶
+static func _bandage(g: Node3D) -> void:
+	_cyl(g, 0.03, 0.05, Vector3(0.03, 0.0, -0.02), "cloth", Vector3(0, 0, 90))
+	_box(g, Vector3(0.05, 0.004, 0.16), Vector3(-0.03, -0.022, 0.03), "cloth", Vector3(0, 28, 0))
+	_arm(g, Vector3(0.07, -0.02, 0.0), Vector3(0.22, -0.2, 0.42))
+	_arm(g, Vector3(-0.08, -0.04, 0.05), Vector3(-0.26, -0.2, 0.36))
 
 
 # ---------------------------------------------------------------- 步槍

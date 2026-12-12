@@ -20,6 +20,8 @@ var _wname: Label
 var _enemies: Label
 var _time: Label
 var _notice: Label
+var _bandage: Label
+var _prompt: Label
 var _slots: Array[Label] = []
 var _feed: VBoxContainer
 
@@ -49,7 +51,9 @@ func _ready() -> void:
 	_enemies = _label(24, C_MAIN, HORIZONTAL_ALIGNMENT_CENTER)
 	_time = _label(17, C_DIM, HORIZONTAL_ALIGNMENT_CENTER)
 	_notice = _label(20, C_ACCENT, HORIZONTAL_ALIGNMENT_CENTER)
-	for i in 4:
+	_bandage = _label(19, C_MAIN)
+	_prompt = _label(24, C_ACCENT, HORIZONTAL_ALIGNMENT_CENTER)
+	for i in player.weapons.data.size():
 		_slots.append(_label(19, C_DIM, HORIZONTAL_ALIGNMENT_RIGHT))
 	_feed = VBoxContainer.new()
 	_feed.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -108,9 +112,15 @@ func _layout() -> void:
 	_time.size = Vector2(320, 24)
 	_notice.position = Vector2((w - 600) * 0.5, h * 0.5 + 96)
 	_notice.size = Vector2(600, 30)
+	_prompt.position = Vector2((w - 600) * 0.5, h * 0.5 + 44)
+	_prompt.size = Vector2(600, 36)
+	# 繃帶數量：放在生命值旁邊（觸控時由「繃帶」按鈕顯示）
+	_bandage.visible = not touch_mode
+	_bandage.position = _hp.position + Vector2(132, 22)
+	_bandage.size = Vector2(220, 30)
 	for i in _slots.size():
 		_slots[i].visible = not touch_mode
-		_slots[i].position = Vector2(w - 210, h * 0.5 - 70 + i * 32)
+		_slots[i].position = Vector2(w - 210, h * 0.5 - 86 + i * 32)
 		_slots[i].size = Vector2(190, 30)
 
 
@@ -121,20 +131,34 @@ func _process(delta: float) -> void:
 	var d := ws.current_data()
 	_hp.text = str(player.hp)
 	_hp.add_theme_color_override("font_color", C_RED if player.hp <= 30 else C_MAIN)
-	_ammo.text = str(ws.mags[ws.current])
-	_ammo.add_theme_color_override("font_color",
-		C_RED if ws.mags[ws.current] <= d.mag_size / 5 else C_MAIN)
-	_reserve.text = "/ ∞" if ws.reserves[ws.current] < 0 else "/ %d" % ws.reserves[ws.current]
+	if d.melee:
+		# 小刀不用子彈
+		_ammo.text = "—"
+		_ammo.add_theme_color_override("font_color", C_MAIN)
+		_reserve.text = ""
+	else:
+		_ammo.text = str(ws.mags[ws.current])
+		_ammo.add_theme_color_override("font_color",
+			C_RED if ws.mags[ws.current] <= d.mag_size / 5 else C_MAIN)
+		_reserve.text = "/ %d" % ws.reserves[ws.current]
 	_wname.text = d.display_name
-	# 武器列只列出已擁有的槍
+	_bandage.text = "繃帶 ×%d　[Q]" % player.bandages
+	_bandage.add_theme_color_override("font_color", C_MAIN if player.bandages > 0 else C_DIM)
+	# 武器列只列出已擁有的武器；子彈打光的槍變暗
 	var row := 0
 	for i in _slots.size():
 		_slots[i].visible = not touch_mode and ws.owned[i]
 		if not ws.owned[i]:
 			continue
-		_slots[i].text = "%s  [%d]" % [ws.data[i].display_name, i + 1]
-		_slots[i].add_theme_color_override("font_color", C_ACCENT if i == ws.current else C_DIM)
-		_slots[i].position.y = size.y * 0.5 - 70 + row * 32
+		var wd := ws.data[i]
+		_slots[i].text = "%s  [%d]" % [wd.display_name, i + 1]
+		var slot_col := C_DIM
+		if i == ws.current:
+			slot_col = C_ACCENT
+		elif not wd.melee and not ws.has_ammo(i):
+			slot_col = Color(1.0, 0.35, 0.3, 0.5)
+		_slots[i].add_theme_color_override("font_color", slot_col)
+		_slots[i].position.y = size.y * 0.5 - 86 + row * 32
 		row += 1
 	_enemies.text = "剩餘敵人  %d / %d" % [game.enemies_alive, game.enemies_total]
 	var secs := int(game.elapsed)
@@ -150,7 +174,15 @@ func _process(delta: float) -> void:
 		e["t"] = float(e["t"]) - delta
 	_dmg = _dmg.filter(func(e: Dictionary) -> bool: return float(e["t"]) > 0.0)
 
-	if _notice_t > 0.0:
+	# 處決提示：站在還沒發現你的敵人背後時出現
+	var can_exec := game.state == Game.GS.PLAYING and player.execute_target() != null
+	_prompt.visible = can_exec and not touch_mode
+	_prompt.text = "按 E 處決"
+
+	if player.bandaging:
+		_notice.text = "包紮中…"
+		_notice.modulate.a = 1.0
+	elif _notice_t > 0.0:
 		_notice_t -= delta
 		_notice.modulate.a = clampf(_notice_t * 2.0, 0.0, 1.0)
 	elif ws.reload_progress() >= 0.0:
@@ -238,6 +270,8 @@ func _draw() -> void:
 		draw_line(c - Vector2(rad, 0), c - Vector2(rad * 0.25, 0), Color.BLACK, 5.0)
 		draw_line(c + Vector2(rad * 0.25, 0), c + Vector2(rad, 0), Color.BLACK, 5.0)
 		draw_line(c + Vector2(0, rad * 0.25), c + Vector2(0, rad), Color.BLACK, 5.0)
+	elif playing and player.alive and player.busy():
+		pass
 	elif playing and player.alive and d.scope_fov <= 0.0:
 		# 動態準星：間距 = 目前散佈角度換算成的螢幕像素
 		var gap := tan(deg_to_rad(ws.current_spread())) / tan(deg_to_rad(player.cam.fov * 0.5)) * h * 0.5 + 3.0
@@ -273,8 +307,10 @@ func _draw() -> void:
 		var alpha := clampf(float(e["t"]), 0.0, 1.0) * 0.85
 		draw_arc(c, 120.0, ang - 0.32, ang + 0.32, 14, Color(1.0, 0.15, 0.1, alpha), 7.0)
 
-	# 換彈進度條
+	# 換彈／包紮進度條
 	var prog := ws.reload_progress()
+	if player.bandaging:
+		prog = player.bandage_progress()
 	if prog >= 0.0 and playing:
 		var bw := 150.0
 		var bp := Vector2(c.x - bw * 0.5, c.y + 78.0)
@@ -284,6 +320,9 @@ func _draw() -> void:
 	# 血量十字
 	var hp_col := C_RED if player.hp <= 30 else C_MAIN
 	var hp_pos := _hp.position + Vector2(-34, 22)
+	# 深色底邊，在淺色的沙地上才看得清楚
+	draw_rect(Rect2(hp_pos + Vector2(6, -2), Vector2(12, 28)), Color(0, 0, 0, 0.6))
+	draw_rect(Rect2(hp_pos + Vector2(-2, 6), Vector2(28, 12)), Color(0, 0, 0, 0.6))
 	draw_rect(Rect2(hp_pos + Vector2(8, 0), Vector2(8, 24)), hp_col)
 	draw_rect(Rect2(hp_pos + Vector2(0, 8), Vector2(24, 8)), hp_col)
 
@@ -416,13 +455,15 @@ func show_start() -> void:
 		lines += "目標：殲滅全部 %d 名守軍。戰死的話，整個戰役會從頭開始。\n" % game.enemies_total
 		lines += "你的狀態　%s\n\n" % cfg["hunger"]
 	if touch_mode:
-		lines += "左側搖桿：移動　　右側滑動：瞄準\n"
-		lines += "射擊鍵可按住拖曳壓槍　　下方按鈕：切換槍枝\n"
-		lines += "狙擊槍請按「開鏡」再射擊"
+		lines += "左側搖桿：移動（輕推＝靜步，推到底＝跑步）　　右側滑動：瞄準\n"
+		lines += "射擊鍵可按住拖曳壓槍　　下方按鈕：切換武器　　狙擊槍請按「開鏡」再射擊\n"
+		lines += "「繃帶」包紮回復生命　　摸到敵人背後會出現「處決」按鈕\n"
 	else:
-		lines += "WASD 移動　　滑鼠 瞄準　　左鍵 射擊　　右鍵 狙擊鏡\n"
-		lines += "R 換彈　　1–4／滾輪 切換槍枝　　空白鍵 跳躍\n"
-		lines += "Ctrl 蹲下（更準）　　Shift 靜步　　Esc 暫停"
+		lines += "WASD 移動　　滑鼠 瞄準　　左鍵 射擊　　右鍵 狙擊鏡　　R 換彈\n"
+		lines += "1–5／滾輪 切換武器（5 小刀）　　空白鍵 跳躍　　Ctrl 蹲下　　Shift 靜步\n"
+		lines += "Q 繃帶（包紮 2.5 秒，生命 +%d）　　E 從背後處決　　Esc 暫停\n" % Player.BANDAGE_HEAL
+	lines += "\n跑步聲和槍聲會引來敵人；靜步或蹲著走才不會被聽見。\n"
+	lines += "趁敵人還沒發現，摸到他背後就能處決。子彈打光只剩小刀。"
 	_menu_body.text = lines
 	_clear_buttons()
 	_button("開始戰鬥", game.start_game)

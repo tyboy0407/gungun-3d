@@ -1,6 +1,7 @@
 class_name TouchControls
 extends Control
-## 手機觸控介面：左側浮動搖桿移動、右側滑動瞄準，加上射擊／開鏡／換彈／跳／蹲與切槍按鈕。
+## 手機觸控介面：左側浮動搖桿移動、右側滑動瞄準，加上射擊／開鏡／換彈／跳／蹲／繃帶／處決與切換武器按鈕。
+## 搖桿輕推是慢走（沒有腳步聲），推到底才是跑步。
 ## 支援多點觸控；按住射擊鍵的同一根手指也能拖曳瞄準（方便壓槍）。
 
 const JOY_RADIUS := 85.0
@@ -36,10 +37,15 @@ func _layout() -> void:
 		{"id": "jump", "pos": Vector2(w - 320, h - 100), "r": 46.0, "label": "跳"},
 		{"id": "crouch", "pos": Vector2(w - 62, h - 72), "r": 42.0, "label": "蹲"},
 		{"id": "pause", "pos": Vector2(w - 46, 46), "r": 30.0, "label": "II"},
+		{"id": "bandage", "pos": Vector2(w - 400, h - 180), "r": 40.0, "label": "繃帶"},
+		{"id": "exec", "pos": Vector2(w - 215, h - 340), "r": 48.0, "label": "處決"},
 	]
+	var count := 5
+	if player != null and not player.weapons.data.is_empty():
+		count = player.weapons.data.size()
 	var bw := 104.0
-	var x0 := w * 0.5 - bw * 2.0
-	for i in 4:
+	var x0 := w * 0.5 - bw * count * 0.5
+	for i in count:
 		_buttons.append({
 			"id": "w%d" % i, "rect": Rect2(x0 + i * bw + 4.0, h - 62.0, bw - 8.0, 50.0),
 			"pos": Vector2.ZERO, "r": 0.0, "label": "",
@@ -90,6 +96,11 @@ func _hit(b: Dictionary, p: Vector2) -> bool:
 func _usable(id: String) -> bool:
 	if id == "aim":
 		return player.weapons.current_data().scope_fov > 0.0
+	if id == "exec":
+		# 只有站在還沒發現你的敵人背後時才出現
+		return player.execute_target() != null
+	if id == "bandage":
+		return player.bandages > 0
 	if id.length() == 2 and id.begins_with("w"):
 		# 還沒買的槍不顯示切換按鈕
 		return player.weapons.owned[int(id.substr(1))]
@@ -143,6 +154,10 @@ func _button_down(id: String) -> void:
 			player.touch_crouch = not player.touch_crouch
 		"pause":
 			game.toggle_pause()
+		"bandage":
+			player.use_bandage()
+		"exec":
+			player.try_execute()
 		_:
 			if id.begins_with("w"):
 				player.weapons.switch_to(int(id.substr(1)))
@@ -204,9 +219,10 @@ func _draw() -> void:
 			var name := ws.data[i].short_name
 			draw_string(font, r.position + Vector2(0, 26), name, HORIZONTAL_ALIGNMENT_CENTER, r.size.x, 19,
 				Color(1, 1, 1, 0.95))
-			var ammo := "%d" % ws.mags[i]
-			draw_string(font, r.position + Vector2(0, 44), ammo, HORIZONTAL_ALIGNMENT_CENTER, r.size.x, 13,
-				Color(1, 1, 1, 0.6))
+			if not ws.data[i].melee:
+				var ammo := "%d / %d" % [ws.mags[i], ws.reserves[i]]
+				draw_string(font, r.position + Vector2(0, 44), ammo, HORIZONTAL_ALIGNMENT_CENTER, r.size.x, 13,
+					Color(1.0, 0.45, 0.4, 0.8) if not ws.has_ammo(i) else Color(1, 1, 1, 0.6))
 			continue
 		var pos: Vector2 = b["pos"]
 		var rad: float = b["r"]
@@ -219,6 +235,12 @@ func _draw() -> void:
 		var fill := Color(1, 1, 1, 0.3) if on else Color(0, 0, 0, 0.28)
 		if id == "fire":
 			fill = Color(1.0, 0.45, 0.2, 0.5) if on else Color(0.9, 0.3, 0.15, 0.28)
+		elif id == "exec":
+			fill = Color(1.0, 0.72, 0.2, 0.55)
+		elif id == "bandage":
+			label = "繃帶 %d" % player.bandages
+			if player.bandaging:
+				fill = Color(1, 1, 1, 0.3)
 		draw_circle(pos, rad, fill)
 		draw_arc(pos, rad, 0.0, TAU, 36, Color(1, 1, 1, 0.55), 2.0)
 		var fs := 22 if rad > 50.0 else 17

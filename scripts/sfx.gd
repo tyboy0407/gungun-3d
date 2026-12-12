@@ -33,6 +33,9 @@ func _ready() -> void:
 	_streams["kill"] = _tone([620.0, 930.0], 0.16, 20.0, 0.55)
 	_streams["pickup"] = _tone([660.0, 990.0], 0.14, 18.0, 0.45)
 	_streams["flesh"] = _thump(0.07, 220.0, 0.5, 0.8)
+	_streams["swing"] = _whoosh(0.2, 0.35, 0.55)
+	_streams["stab"] = _thump(0.16, 160.0, 0.95, 0.7)
+	_streams["bandage"] = _whoosh(0.55, 0.12, 0.4)
 
 	for i in 12:
 		var p := AudioStreamPlayer.new()
@@ -135,6 +138,22 @@ func _pump() -> AudioStreamWAV:
 		var t2 := maxf(t - 0.17, 0.0)
 		var e2 := exp(-t2 * 34.0) if t >= 0.17 else 0.0
 		var s := lpv * (e1 + e2) * 1.1 + sin(TAU * 420.0 * t) * (e1 + e2) * 0.25
+		data.encode_s16(i * 2, int(clampf(s, -1.0, 1.0) * 26000.0))
+	return _wav(data)
+
+
+## 咻一聲的氣流／布料摩擦聲（揮刀、包紮）
+func _whoosh(dur: float, lp: float, gain: float) -> AudioStreamWAV:
+	var n := int(dur * RATE)
+	var data := PackedByteArray()
+	data.resize(n * 2)
+	var lpv := 0.0
+	for i in n:
+		var k := float(i) / n
+		var noise := _rng.randf_range(-1.0, 1.0)
+		lpv += (noise - lpv) * lp * (0.5 + k)
+		var env := sin(k * PI)
+		var s := lpv * env * env * gain * 2.4
 		data.encode_s16(i * 2, int(clampf(s, -1.0, 1.0) * 26000.0))
 	return _wav(data)
 

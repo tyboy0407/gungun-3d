@@ -9,6 +9,7 @@ extends Node
 ##   槍枝與彈藥價格                  → SHOP
 ##   升級效果與價格                  → UPGRADES / UPGRADE_COST
 ##   食物                            → FOODS
+##   繃帶、敵人掉落機率              → BANDAGE_* / DROP_*
 ##   飢餓的懲罰                      → hunger_info()
 
 signal changed
@@ -22,7 +23,14 @@ const START_SATIETY := 70
 const KILL_GOLD := 8
 const HEADSHOT_GOLD := 6
 ## 戰場上撿到一份糧食增加的飽食度
-const FOOD_PICKUP := 6
+const FOOD_PICKUP := 5
+## 敵人死亡時掉落彈藥、糧食的機率（其餘什麼都不掉；不會掉治療包）
+const DROP_AMMO := 0.35
+const DROP_FOOD := 0.3
+## 繃帶：開局數量、最多攜帶數量、價格。效果（回復量與包紮時間）在 Player 裡。
+const START_BANDAGES := 1
+const BANDAGE_MAX := 3
+const BANDAGE_PRICE := 45
 
 # ---------------------------------------------------------------- 世界觀
 
@@ -84,16 +92,18 @@ const NATIONS: Array[Dictionary] = [
 const MAP_NAMES := {"desert": "沙漠據點", "town": "廢墟城鎮", "farm": "農莊糧倉"}
 const SKY_NAMES := {"day": "晴朗", "dusk": "黃昏", "dust": "沙塵", "overcast": "陰天"}
 
-## 各難度的敵人強度：hp 血量倍率、dmg 傷害倍率、sigma 瞄準誤差倍率（越小越準）
+## 各難度的敵人強度：hp 血量倍率、dmg 傷害倍率、sigma 瞄準誤差倍率（越小越準）、
+## bandage 每個敵人帶著繃帶的機率
 const TIERS := {
-	1: {"label": "低", "hp": 0.8, "dmg": 0.8, "sigma": 1.25},
-	2: {"label": "中", "hp": 1.0, "dmg": 1.0, "sigma": 1.0},
-	3: {"label": "高", "hp": 1.1, "dmg": 1.12, "sigma": 0.9},
-	4: {"label": "極高", "hp": 1.2, "dmg": 1.25, "sigma": 0.82},
+	1: {"label": "低", "hp": 0.8, "dmg": 0.8, "sigma": 1.25, "bandage": 0.3},
+	2: {"label": "中", "hp": 1.0, "dmg": 1.0, "sigma": 1.0, "bandage": 0.4},
+	3: {"label": "高", "hp": 1.1, "dmg": 1.12, "sigma": 0.9, "bandage": 0.5},
+	4: {"label": "極高", "hp": 1.2, "dmg": 1.25, "sigma": 0.82, "bandage": 0.6},
 }
 
-## 可購買的槍：price 槍價、ammo 買槍附贈的子彈、mag_price 補一個彈匣的價格
+## 槍枝：price 槍價、ammo 買槍附贈的子彈（手槍是開局就有的子彈）、mag_price 補一個彈匣的價格
 const SHOP := {
+	"pistol": {"price": 0, "ammo": 48, "mag_price": 12},
 	"rifle": {"price": 300, "ammo": 90, "mag_price": 28},
 	"shotgun": {"price": 220, "ammo": 21, "mag_price": 22},
 	"sniper": {"price": 420, "ammo": 15, "mag_price": 30},
@@ -124,6 +134,7 @@ var conquered: Array[String] = []
 var owned: Dictionary = {}
 var ammo: Dictionary = {}
 var upgrades: Dictionary = {}
+var bandages := 0
 var food_bought := 0
 var kills_total := 0
 ## 跨戰役保留的紀錄
@@ -230,7 +241,7 @@ func apply_upgrades(d: WeaponData) -> void:
 	d.shell_time *= 1.0 - 0.08 * ml
 
 
-## 套用升級後的四把槍（順序固定：手槍、步槍、狙擊槍、散彈槍）
+## 套用升級後的武器（順序固定：手槍、步槍、狙擊槍、散彈槍、小刀）
 func weapon_list(with_upgrades := true) -> Array[WeaponData]:
 	var list := WeaponData.all()
 	if active and with_upgrades:
@@ -252,7 +263,7 @@ func battle_owns(weapon_id: String) -> bool:
 	return owns(weapon_id) if in_battle() else true
 
 
-## 進入戰鬥時每把槍帶的子彈總數；-1 代表無限
+## 進入戰鬥時每把槍帶的子彈總數；-1 代表不用子彈（小刀）
 func ammo_for(d: WeaponData) -> int:
 	if d.reserve < 0:
 		return -1
@@ -270,8 +281,10 @@ func new_run() -> void:
 	satiety = START_SATIETY
 	conquered = []
 	owned = {"pistol": true}
-	ammo = {}
+	# 手槍開局 12 發上膛 + 36 發備彈，打完要花金幣補
+	ammo = {"pistol": int(SHOP["pistol"]["ammo"])}
 	upgrades = {}
+	bandages = START_BANDAGES
 	food_bought = 0
 	kills_total = 0
 	battle = {}
@@ -291,6 +304,7 @@ func begin_battle(id: String) -> bool:
 		"debug": false, "nation": id, "name": n["name"], "title": n["title"], "desc": n["desc"],
 		"map": n["map"], "sky": n["sky"], "count": n["count"],
 		"hp_mult": tier["hp"], "dmg_mult": tier["dmg"], "sigma_mult": tier["sigma"],
+		"bandage_chance": tier["bandage"], "bandages": bandages,
 		"max_hp": hunger["hp"], "speed": hunger["speed"], "hunger": hunger_text(hunger),
 	}
 	save()
@@ -306,6 +320,7 @@ func battle_config() -> Dictionary:
 		"debug": true, "nation": "", "name": "靶場測試", "title": "", "desc": "殲滅據點內的所有敵人",
 		"map": "desert", "sky": "day", "count": 10,
 		"hp_mult": 1.0, "dmg_mult": 1.0, "sigma_mult": 1.0,
+		"bandage_chance": 0.4, "bandages": 2,
 		"max_hp": 100, "speed": 1.0, "hunger": "",
 	}
 
@@ -314,10 +329,11 @@ func in_battle() -> bool:
 	return active and not battle.is_empty()
 
 
-## 把戰鬥結束時剩下的子彈存回戰役
+## 把戰鬥結束時剩下的子彈與繃帶存回戰役
 func store_ammo(ws: WeaponSystem) -> void:
 	if not in_battle():
 		return
+	bandages = clampi(ws.player.bandages, 0, BANDAGE_MAX)
 	for i in ws.data.size():
 		var d := ws.data[i]
 		if d.reserve < 0 or not ws.owned[i]:
@@ -384,6 +400,7 @@ func die() -> Dictionary:
 	owned = {}
 	ammo = {}
 	upgrades = {}
+	bandages = 0
 	gold = 0
 	satiety = 0
 	save()
@@ -450,6 +467,15 @@ func buy_food(index: int) -> bool:
 	return true
 
 
+func buy_bandage() -> bool:
+	if bandages >= BANDAGE_MAX or gold < BANDAGE_PRICE:
+		return false
+	gold -= BANDAGE_PRICE
+	bandages += 1
+	_after_purchase()
+	return true
+
+
 func _weapon(weapon_id: String) -> WeaponData:
 	for d in weapon_list():
 		if d.id == weapon_id:
@@ -477,6 +503,7 @@ func save() -> void:
 	cfg.set_value("run", "owned", owned)
 	cfg.set_value("run", "ammo", ammo)
 	cfg.set_value("run", "upgrades", upgrades)
+	cfg.set_value("run", "bandages", bandages)
 	cfg.set_value("run", "food_bought", food_bought)
 	cfg.set_value("run", "kills_total", kills_total)
 	cfg.save(SAVE_PATH)
@@ -503,5 +530,9 @@ func load_save() -> void:
 	ammo = a if a is Dictionary else {}
 	var u: Variant = cfg.get_value("run", "upgrades", {})
 	upgrades = u if u is Dictionary else {}
+	bandages = clampi(int(cfg.get_value("run", "bandages", START_BANDAGES)), 0, BANDAGE_MAX)
+	# 舊存檔的手槍是無限子彈，沒有記錄數量：補上開局的份量
+	if active and not ammo.has("pistol"):
+		ammo["pistol"] = int(SHOP["pistol"]["ammo"])
 	food_bought = int(cfg.get_value("run", "food_bought", 0))
 	kills_total = int(cfg.get_value("run", "kills_total", 0))

@@ -184,8 +184,8 @@ func _pick_default() -> void:
 func _refresh() -> void:
 	var hunger := Campaign.hunger_info(Campaign.satiety)
 	_land.text = "領土 %d / %d" % [Campaign.conquered.size(), Campaign.NATIONS.size()]
-	_gold.text = "金幣 %d" % Campaign.gold
-	_sat.text = "飽食度 %d（%s）" % [Campaign.satiety, hunger["label"]]
+	_gold.text = "金幣 %d　繃帶 %d" % [Campaign.gold, Campaign.bandages]
+	_sat.text ="飽食度 %d（%s）" % [Campaign.satiety, hunger["label"]]
 	_sat.add_theme_color_override("font_color", hunger["color"])
 	_sat_bar.value = Campaign.satiety
 	var fill := StyleBoxFlat.new()
@@ -495,7 +495,8 @@ func show_intro(first: bool) -> void:
 		col.add_child(l)
 	var rules := UiKit.label(
 		"規則：每次出征都會消耗飽食度，越餓生命上限與移動速度越低。打贏可得金幣與糧食；" \
-		+ "金幣能在軍械庫買槍、補子彈、升級，或在補給站買食物。戰死則整個戰役從頭開始。",
+		+ "金幣能在軍械庫買槍、補子彈、升級，或在補給站買食物與繃帶。" \
+		+ "子彈（包含手槍）用完要花錢補，打光就只剩小刀。戰死則整個戰役從頭開始。",
 		17, UiKit.C_DIM, true)
 	rules.custom_minimum_size = Vector2(760, 0)
 	col.add_child(rules)
@@ -520,7 +521,10 @@ func show_armory() -> void:
 		legend += "%s：%s　　" % [u["name"], u["desc"]]
 	col.add_child(UiKit.label("升級（每項最多 %d 級）　%s" % [Campaign.UPGRADE_MAX, legend.strip_edges()], 15, UiKit.C_DIM))
 	for d in Campaign.weapon_list():
-		col.add_child(_weapon_card(d))
+		# 小刀隨身攜帶，不用買也不能升級
+		if not d.melee:
+			col.add_child(_weapon_card(d))
+	col.add_child(UiKit.label("小刀隨身攜帶、不用子彈：子彈打光時的最後手段，從背後偷襲一刀斃命。", 15, UiKit.C_DIM))
 	col.add_child(_centered(UiKit.button("返回", close_modal, Vector2(220, 50))))
 
 
@@ -560,7 +564,7 @@ func _weapon_card(d: WeaponData) -> PanelContainer:
 	ammo.custom_minimum_size = Vector2(230, 0)
 	ammo.alignment = BoxContainer.ALIGNMENT_CENTER
 	if d.reserve < 0:
-		ammo.add_child(UiKit.label("子彈無限", 18, UiKit.C_GREEN))
+		ammo.add_child(UiKit.label("不用子彈", 18, UiKit.C_GREEN))
 	else:
 		var have := int(Campaign.ammo.get(d.id, 0))
 		var cap := Campaign.ammo_cap(d)
@@ -609,6 +613,14 @@ func show_supply() -> void:
 			Vector2(520, 54), 21)
 		b.disabled = Campaign.gold < price or Campaign.satiety >= 100
 		col.add_child(_centered(b))
+	# 繃帶
+	var bb := UiKit.button("繃帶　持有 %d / %d　　金幣 %d" % [Campaign.bandages, Campaign.BANDAGE_MAX, Campaign.BANDAGE_PRICE],
+		Campaign.buy_bandage, Vector2(520, 54), 21)
+	bb.disabled = Campaign.gold < Campaign.BANDAGE_PRICE or Campaign.bandages >= Campaign.BANDAGE_MAX
+	col.add_child(_centered(bb))
+	col.add_child(UiKit.label(
+		"繃帶：戰場上按 Q 包紮 %.1f 秒，回復 %d 生命。包紮時不能開槍、走得慢，先躲好再用。敵人不會掉治療包。" % [
+			Player.BANDAGE_TIME, Player.BANDAGE_HEAL], 16, UiKit.C_DIM, true))
 	col.add_child(HSeparator.new())
 	for line in ["50 以上　溫飽：狀態正常", "25–49　飢餓：生命上限 85、移動速度 -8%",
 			"1–24　極度飢餓：生命上限 65、移動速度 -18%", "0　瀕臨餓死：生命上限 45、移動速度 -28%"]:

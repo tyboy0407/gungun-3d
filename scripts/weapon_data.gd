@@ -15,7 +15,7 @@ var pellets := 1
 var head_mult := 4.0
 var leg_mult := 0.75
 var mag_size := 12
-## 備彈量，-1 代表無限
+## 備彈量，-1 代表不用子彈（小刀）
 var reserve := -1
 var reserve_max := -1
 var reload_time := 2.0
@@ -68,6 +68,15 @@ var noise_radius := 22.0
 var cycle := ""
 var draw_time := 0.35
 var tracer_width := 0.012
+## 撿到敵人掉落的彈藥時補充的發數（少量）
+var pickup_ammo := 0
+
+## --- 近戰（小刀）---
+## 近戰武器不耗子彈、沒有聲音，攻擊距離為 melee_range 公尺
+var melee := false
+var melee_range := 2.2
+## 從背後砍，或敵人還沒發現玩家時的傷害倍率
+var backstab_mult := 4.0
 
 
 static func all() -> Array[WeaponData]:
@@ -83,7 +92,9 @@ static func all() -> Array[WeaponData]:
 	p.damage = 30.0
 	p.head_mult = 4.0
 	p.mag_size = 12
-	p.reserve = -1
+	p.reserve = 36
+	p.reserve_max = 48
+	p.pickup_ammo = 6
 	p.reload_time = 1.6
 	p.pattern = [Vector2(1.5, 0.0)]
 	p.recoil_jitter = Vector2(0.3, 0.55)
@@ -102,7 +113,7 @@ static func all() -> Array[WeaponData]:
 	p.falloff_end = 45.0
 	p.falloff_min = 0.55
 	p.sound = "pistol"
-	p.noise_radius = 13.0
+	p.noise_radius = 26.0
 	p.draw_time = 0.25
 	list.append(p)
 
@@ -118,6 +129,7 @@ static func all() -> Array[WeaponData]:
 	r.mag_size = 30
 	r.reserve = 120
 	r.reserve_max = 150
+	r.pickup_ammo = 10
 	r.reload_time = 2.3
 	r.pattern = _rifle_pattern()
 	r.recoil_jitter = Vector2(0.12, 0.16)
@@ -137,7 +149,7 @@ static func all() -> Array[WeaponData]:
 	r.falloff_end = 80.0
 	r.falloff_min = 0.7
 	r.sound = "rifle"
-	r.noise_radius = 18.0
+	r.noise_radius = 34.0
 	r.draw_time = 0.4
 	list.append(r)
 
@@ -154,6 +166,7 @@ static func all() -> Array[WeaponData]:
 	s.mag_size = 5
 	s.reserve = 20
 	s.reserve_max = 30
+	s.pickup_ammo = 2
 	s.reload_time = 3.0
 	s.pattern = [Vector2(5.5, 0.0)]
 	s.recoil_jitter = Vector2(0.5, 1.1)
@@ -174,7 +187,7 @@ static func all() -> Array[WeaponData]:
 	s.falloff_min = 1.0
 	s.sound = "sniper"
 	s.volume = 2.0
-	s.noise_radius = 24.0
+	s.noise_radius = 45.0
 	s.cycle = "bolt"
 	s.draw_time = 0.55
 	s.tracer_width = 0.02
@@ -193,6 +206,7 @@ static func all() -> Array[WeaponData]:
 	g.mag_size = 7
 	g.reserve = 28
 	g.reserve_max = 35
+	g.pickup_ammo = 3
 	g.shell_reload = true
 	g.shell_time = 0.45
 	g.pattern = [Vector2(4.6, 0.0)]
@@ -213,11 +227,40 @@ static func all() -> Array[WeaponData]:
 	g.falloff_min = 0.22
 	g.sound = "shotgun"
 	g.volume = 1.0
-	g.noise_radius = 20.0
+	g.noise_radius = 38.0
 	g.cycle = "pump"
 	g.draw_time = 0.45
 	g.tracer_width = 0.008
 	list.append(g)
+
+	# ---------- 5. 小刀 ----------
+	# 隨身攜帶、不用子彈、沒有聲音。正面要砍好幾刀，從背後或趁敵人沒發現時一刀斃命。
+	var k := WeaponData.new()
+	k.id = "knife"
+	k.display_name = "小刀"
+	k.short_name = "小刀"
+	k.melee = true
+	k.auto = true
+	k.fire_interval = 0.55
+	k.damage = 45.0
+	k.head_mult = 1.5
+	k.leg_mult = 0.75
+	k.mag_size = 0
+	k.reserve = -1
+	k.pattern = [Vector2.ZERO]
+	k.recoil_jitter = Vector2.ZERO
+	k.spread_base = 0.5
+	k.spread_move = 0.0
+	k.spread_air = 0.0
+	k.spread_shot = 0.0
+	k.spread_max = 0.0
+	k.kick_z = 0.0
+	k.kick_rot = 0.0
+	k.view_pos = Vector3(0.2, -0.2, -0.5)
+	k.sound = "swing"
+	k.noise_radius = 0.0
+	k.draw_time = 0.22
+	list.append(k)
 
 	return list
 

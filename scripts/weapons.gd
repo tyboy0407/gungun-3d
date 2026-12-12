@@ -18,6 +18,8 @@ var reserves: Array[int] = []
 ## 這場戰鬥能不能用這把槍（戰役中要先在軍械庫買）
 var owned: Array[bool] = []
 var current := 1
+## 小刀在 data 裡的位置
+var knife_index := -1
 var state: St = St.SWITCH_IN
 var scoped := false
 var active := true
@@ -47,6 +49,14 @@ var _bob_t := 0.0
 var _cycle_t := -1.0
 var _cycle_snd := false
 var _flash_t := 0.0
+var _grab: Node3D
+var _bandage_vm: Node3D
+## 小刀揮擊動畫的時間；-1 代表沒有在揮
+var _stab_t := -1.0
+## 處決動畫
+var _exec_t := -1.0
+var _exec_total := 1.0
+var _exec_prev := 0
 
 
 func _ready() -> void:
@@ -56,8 +66,11 @@ func _ready() -> void:
 	_vm.scale = Vector3.ONE * VM_SCALE
 	add_child(_vm)
 	for d in data:
-		var has := Campaign.battle_owns(d.id)
+		# 小刀隨身攜帶，不需要買
+		var has := d.melee or Campaign.battle_owns(d.id)
 		owned.append(has)
+		if d.melee:
+			knife_index = owned.size() - 1
 		var total := Campaign.ammo_for(d)
 		if total < 0:
 			mags.append(d.mag_size)
@@ -90,12 +103,34 @@ func _ready() -> void:
 	_light.position = Vector3(0.1, -0.05, -0.6)
 	add_child(_light)
 
-	current = 1 if owned[1] else 0
+	# 處決時壓制敵人的左手、包紮時的雙手（平常隱藏）
+	_grab = GunBuilder.build("grab", true)
+	_grab.visible = false
+	_vm.add_child(_grab)
+	_bandage_vm = GunBuilder.build("bandage", true)
+	_bandage_vm.visible = false
+	_vm.add_child(_bandage_vm)
+
+	current = _first_usable()
 	_begin_draw()
 
 
 func current_data() -> WeaponData:
 	return data[current]
+
+
+func has_ammo(i: int) -> bool:
+	return owned[i] and not data[i].melee and mags[i] + maxi(reserves[i], 0) > 0
+
+
+## 開場與子彈打光時要拿哪一把：步槍優先，其次是其他還有子彈的槍，全都沒子彈就只剩小刀
+func _first_usable(skip := -1) -> int:
+	if skip != 1 and data.size() > 1 and has_ammo(1):
+		return 1
+	for i in data.size():
+		if i != skip and has_ammo(i):
+			return i
+	return knife_index if knife_index >= 0 else 0
 
 
 func set_active(on: bool) -> void:
@@ -111,7 +146,34 @@ func lock_fire(t: float) -> void:
 
 
 func _can_input() -> bool:
-	return active and player.input_enabled and player.alive
+	return active and player.input_enabled and player.alive and not player.busy()
+
+
+## 開始包紮或處決前：中斷換彈、切槍與開鏡
+func interrupt() -> void:
+	_set_scope(false)
+	_want_rescope = false
+	_buffer = 0.0
+	if state == St.SWITCH_OUT:
+		current = _pending
+		for m in _models:
+			m.visible = false
+		_models[current].visible = true
+	state = St.READY
+
+
+## 處決動畫：暫時換成小刀，左手壓制、右手刺出，結束後換回原本的武器
+func begin_execution(total: float) -> void:
+	interrupt()
+	_exec_prev = current
+	_exec_t = 0.0
+	_exec_total = total
+	for m in _models:
+		m.visible = false
+	if knife_index >= 0:
+		_models[knife_index].visible = true
+	_grab.visible = true
+	_lower = 0.0
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -210,7 +272,7 @@ func start_reload() -> void:
 		Sfx.play("mag_out", -4.0)
 
 
-## 撿到彈藥箱：補充所有非無限備彈的槍
+## 撿到敵人掉的彈藥：每把持有的槍補少量子彈
 func add_ammo() -> bool:
 	var any := false
 	for i in data.size():
@@ -218,7 +280,7 @@ func add_ammo() -> bool:
 		if d.reserve < 0 or not owned[i]:
 			continue
 		if reserves[i] < d.reserve_max:
-			reserves[i] = mini(reserves[i] + d.mag_size, d.reserve_max)
+			reserves[i] = mini(reserves[i] + d.pickup_ammo, d.reserve_max)
 			any = true
 	return any
 
@@ -324,10 +386,17 @@ func _update_state(delta: float, d: WeaponData) -> void:
 # ---------------------------------------------------------------- 射擊
 
 func _fire(d: WeaponData) -> void:
+	if d.melee:
+		_melee(d)
+		return
 	if mags[current] <= 0:
 		Sfx.play("click", -2.0)
 		_cooldown = 0.25
-		start_reload()
+		if reserves[current] == 0:
+			# 這把槍完全沒子彈了：換成還有子彈的槍，全都打光就只能拔刀
+			switch_to(_first_usable(current))
+		else:
+			start_reload()
 		return
 	mags[current] -= 1
 	shots_total += 1
@@ -383,6 +452,58 @@ func _fire(d: WeaponData) -> void:
 		_want_rescope = mags[current] > 0
 	fired.emit()
 	get_tree().call_group("enemies", "hear_noise", player.global_position, d.noise_radius)
+
+
+## 小刀揮擊：沒有聲音、不會驚動敵人。從背後或趁敵人還沒發現時一刀斃命。
+func _melee(d: WeaponData) -> void:
+	_cooldown = d.fire_interval
+	_since_shot = 0.0
+	_stab_t = 0.0
+	Sfx.play(d.sound, -7.0, randf_range(0.94, 1.08))
+	var origin := player.cam.global_position
+	var aim := player.cam.global_basis
+	var space := get_world_3d().direct_space_state
+	# 用一小束射線判定，貼身時不用瞄得很準
+	var offsets: Array[Vector2] = [Vector2.ZERO, Vector2(0.1, 0), Vector2(-0.1, 0), Vector2(0, 0.1),
+		Vector2(0, -0.14), Vector2(0.2, -0.05), Vector2(-0.2, -0.05)]
+	var wall: Dictionary = {}
+	for o in offsets:
+		var dir := (-aim.z + aim.x * o.x + aim.y * o.y).normalized()
+		var q := PhysicsRayQueryParameters3D.create(origin, origin + dir * d.melee_range, 1 | 8)
+		q.collide_with_areas = true
+		q.collide_with_bodies = true
+		var hit := space.intersect_ray(q)
+		if hit.is_empty():
+			continue
+		var collider: Object = hit["collider"]
+		if not (collider is Area3D and collider.has_meta("enemy")):
+			if o == Vector2.ZERO:
+				wall = hit
+			continue
+		var enemy: Enemy = collider.get_meta("enemy")
+		var part: String = collider.get_meta("part")
+		var dmg := d.damage
+		if part == "head":
+			dmg *= d.head_mult
+		elif part == "legs":
+			dmg *= d.leg_mult
+		if enemy.is_unaware() or enemy.is_behind(player.global_position):
+			dmg *= d.backstab_mult
+		var pos: Vector3 = hit["position"]
+		Fx.blood(pos, -dir)
+		Sfx.play("stab", -5.0, randf_range(0.95, 1.1))
+		var killed := enemy.take_hit(dmg, part, dir, player.global_position, "knife")
+		hit_confirmed.emit(false, killed)
+		if killed:
+			Sfx.play("kill", -5.0)
+		return
+	if not wall.is_empty():
+		var normal: Vector3 = wall["normal"]
+		var body: Object = wall["collider"]
+		var surf := "sand"
+		if body.has_meta("surf"):
+			surf = body.get_meta("surf")
+		Fx.impact(wall["position"], normal, surf)
 
 
 func _spread_dir(aim: Basis, spread_deg: float) -> Vector3:
@@ -484,6 +605,24 @@ func _update_viewmodel(delta: float, d: WeaponData) -> void:
 			_flash.visible = false
 	_light.light_energy = lerpf(_light.light_energy, 0.0, 1.0 - exp(-40.0 * delta))
 
+	if _exec_t >= 0.0:
+		_update_execution(delta)
+		return
+
+	# 包紮：收起武器，畫面下方出現纏繃帶的雙手
+	var wrapping := player.bandaging
+	if wrapping != _bandage_vm.visible:
+		_bandage_vm.visible = wrapping
+		_models[current].visible = not wrapping
+		if not wrapping:
+			_lower = 1.0
+	if wrapping:
+		var t := player.bandage_progress() * Player.BANDAGE_TIME
+		_vm.position = Vector3(sin(t * 4.5) * 0.02, -0.17 + sin(t * 9.0) * 0.012, -0.5) * VM_SCALE
+		_vm.rotation = Vector3(-0.3, 0.0, sin(t * 9.0) * 0.14)
+		player.take_look_delta()
+		return
+
 	# 收槍 / 舉槍 / 換彈時把槍壓低
 	var lower_target := 0.0
 	var tilt_target := 0.0
@@ -527,6 +666,24 @@ func _update_viewmodel(delta: float, d: WeaponData) -> void:
 	rot.y += _sway.x * 1.2
 	rot.x -= _sway.y * 1.2
 
+	# 小刀：刀尖朝上、刀面斜向畫面中央，才看得到刀身
+	if d.melee:
+		rot.x += 0.5
+		rot.y += 0.45
+		rot.z += 0.25
+
+	# 小刀揮擊：往前刺出再收回
+	if _stab_t >= 0.0:
+		_stab_t += delta
+		var sk := sin(clampf(_stab_t / 0.32, 0.0, 1.0) * PI)
+		pos.z -= sk * 0.36
+		pos.x -= sk * 0.12
+		pos.y += sk * 0.06
+		rot.y += sk * 0.2
+		rot.x -= sk * 0.45
+		if _stab_t > 0.32:
+			_stab_t = -1.0
+
 	# 拉栓 / 上膛動畫
 	if _cycle_t >= 0.0:
 		_cycle_t += delta
@@ -555,3 +712,32 @@ func _update_viewmodel(delta: float, d: WeaponData) -> void:
 
 	_vm.position = pos * VM_SCALE
 	_vm.rotation = rot
+
+
+## 處決動畫（第一人稱）：左手伸出壓制 → 右手持刀刺入 → 收手，結束後換回原本的武器
+func _update_execution(delta: float) -> void:
+	_exec_t += delta
+	var t := _exec_t
+	var k_in := smoothstep(0.0, 0.28, t)
+	var k_stab := smoothstep(0.34, 0.5, t)
+	var k_out := smoothstep(_exec_total - 0.35, _exec_total, t)
+	_vm.position = Vector3.ZERO
+	_vm.rotation = Vector3.ZERO
+	var down := Vector3(0.0, -0.45, 0.25)
+	_grab.position = Vector3(-0.2, -0.06, -0.66) + down * (1.0 - k_in) + down * k_out
+	_grab.rotation = Vector3(0.0, -0.25, 0.0)
+	if knife_index >= 0:
+		var knife := _models[knife_index]
+		var ready_pos := Vector3(0.36, -0.1, -0.34)
+		var stab_pos := Vector3(0.1, -0.1, -0.74)
+		knife.position = ready_pos.lerp(stab_pos, k_stab) + down * (1.0 - k_in) + down * k_out
+		knife.rotation = Vector3(0.2 * (1.0 - k_stab), 0.55 - 0.3 * k_stab, -0.5 * (1.0 - k_stab))
+	player.take_look_delta()
+	if t >= _exec_total:
+		_exec_t = -1.0
+		_grab.visible = false
+		if knife_index >= 0:
+			_models[knife_index].position = Vector3.ZERO
+			_models[knife_index].rotation = Vector3.ZERO
+		current = _exec_prev
+		_begin_draw()

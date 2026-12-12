@@ -68,7 +68,9 @@ func _ready() -> void:
 	player.max_hp = int(cfg["max_hp"])
 	player.hp = player.max_hp
 	player.speed_scale = float(cfg["speed"])
+	player.bandages = int(cfg.get("bandages", 0))
 	player.died.connect(_on_player_died)
+	player.bandaged.connect(_on_bandaged)
 
 	_spawn_enemies()
 	_build_ui()
@@ -106,6 +108,9 @@ func _spawn_enemies() -> void:
 		e.hp_mult = float(cfg["hp_mult"])
 		e.dmg_mult = float(cfg["dmg_mult"])
 		e.sigma_mult = float(cfg["sigma_mult"])
+		# 有些敵人身上帶著繃帶，生命過低時會躲起來包紮
+		if randf() < float(cfg.get("bandage_chance", 0.4)):
+			e.bandages = 1
 		e.player = player
 		world.add_child(e)
 		e.global_position = pos
@@ -259,18 +264,20 @@ func _process(delta: float) -> void:
 func _on_enemy_died(enemy: Enemy, headshot: bool) -> void:
 	kills += 1
 	enemies_alive -= 1
-	if headshot:
+	if enemy.death_cause == "execute":
+		hud.add_feed("處決  %s" % enemy.label, Hud.C_ACCENT)
+	elif enemy.death_cause == "knife":
+		hud.add_feed("刀殺  %s" % enemy.label, Hud.C_ACCENT)
+	elif headshot:
 		headshot_kills += 1
 		hud.add_feed("爆頭擊殺  %s" % enemy.label, Hud.C_ACCENT)
 	else:
 		hud.add_feed("擊殺  %s" % enemy.label)
-	# 掉落補給：醫療包、彈藥，戰役中還有機會掉糧食
+	# 掉落：只會掉少量彈藥或糧食（不會掉治療包；回血要靠自己帶的繃帶）
 	var roll := randf()
-	if roll < 0.24:
-		_drop("med", enemy.global_position)
-	elif roll < 0.58:
+	if roll < Campaign.DROP_AMMO:
 		_drop("ammo", enemy.global_position)
-	elif roll < 0.8 and Campaign.in_battle():
+	elif roll < Campaign.DROP_AMMO + Campaign.DROP_FOOD and Campaign.in_battle():
 		_drop("food", enemy.global_position)
 	if enemies_alive <= 0 and state == GS.PLAYING:
 		_finish(true)
@@ -285,13 +292,14 @@ func _drop(kind: String, pos: Vector3) -> void:
 
 
 func _on_pickup(kind: String) -> void:
-	match kind:
-		"med":
-			hud.notify("+30 生命")
-		"food":
-			hud.notify("撿到糧食　飽食度 +%d" % Campaign.FOOD_PICKUP)
-		_:
-			hud.notify("彈藥補給")
+	if kind == "food":
+		hud.notify("撿到糧食　飽食度 +%d" % Campaign.FOOD_PICKUP)
+	else:
+		hud.notify("撿到少量彈藥")
+
+
+func _on_bandaged(amount: int) -> void:
+	hud.notify("包紮完成　生命 +%d" % amount)
 
 
 func _on_player_died() -> void:
@@ -402,7 +410,7 @@ func _touch_test() -> void:
 	await _wait(0.1)
 	print("[touch] look drag 120px: yaw change deg = ", rad_to_deg(player.yaw - yaw0))
 
-	var slot: Vector2 = ft * Vector2(sz.x * 0.5 + 104.0 * 1.5, sz.y - 37.0)
+	var slot: Vector2 = ft * Vector2(sz.x * 0.5 + 104.0, sz.y - 37.0)
 	_touch(4, slot, true)
 	await _wait(0.05)
 	_touch(4, slot, false)

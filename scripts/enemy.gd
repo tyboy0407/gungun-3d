@@ -1,11 +1,25 @@
 class_name Enemy
 extends CharacterBody3D
-## 敵人 AI：巡邏 → 察覺（看到／聽到槍聲／被打）→ 交戰（追擊、橫移、點放射擊）→ 死亡。
+## 敵人 AI：巡邏 → 察覺（看到／聽到腳步聲或槍聲／被打）→ 交戰 → 死亡。
+## 交戰時不會直接衝到玩家面前：會先找掩體，躲在後面，再探頭（或站起來）射擊；
+## 找不到掩體才在空地上保持距離對射。帶著繃帶的敵人生命過低時會躲起來包紮。
 ## 碰撞層：3 = enemy（身體）、4 = hitbox（頭／身體／腿的受擊判定區）。
 
 signal died(enemy: Enemy, headshot: bool)
 
 enum St { PATROL, ALERT, COMBAT, DEAD }
+## 交戰中的行為：OPEN 空地對射、TO_COVER 跑向掩體、HIDE 躲在掩體後、PEEK 探頭射擊、HEAL 包紮
+enum Mode { OPEN, TO_COVER, HIDE, PEEK, HEAL }
+
+## 蹲下時身體降低的高度
+const CROUCH_DROP := 0.45
+## 包紮需要的時間（秒）與回復的生命
+const HEAL_TIME := 2.5
+const HEAL_AMOUNT := 30.0
+## 生命低於這個比例就想包紮
+const HEAL_BELOW := 0.45
+## 找掩體時搜尋的距離（公尺），每一圈取 10 個方向
+const COVER_RINGS: Array[float] = [2.5, 5.0, 8.0, 11.5]
 
 ## 各兵種的數值。想調難度改這裡：dmg 傷害、sigma 瞄準誤差（度，越大越不準）、react 反應時間。
 const KINDS := {
@@ -45,6 +59,11 @@ var player: Player
 var hp_mult := 1.0
 var dmg_mult := 1.0
 var sigma_mult := 1.0
+## 身上的繃帶數量（由 Game 在生成時隨機決定）
+var bandages := 0
+## 死因："shot" 槍殺、"knife" 小刀、"execute" 處決
+var death_cause := "shot"
+var mode: Mode = Mode.OPEN
 
 var _cfg: Dictionary = {}
 var _nav: NavigationAgent3D
@@ -80,6 +99,30 @@ var _flinch := 0.0
 var _radar_t := 0.0
 var _anim_t := 0.0
 var _moving := false
+var _max_hp := 100.0
+## 聽到腳步聲的累積量，滿 1 就會去查看
+var _heard := 0.0
+## 最近被打中過（定點的敵人會在兩次射擊之間蹲下）
+var _hurt_t := 0.0
+## 掩體
+var _mode_t := 0.0
+var _cover_ok := false
+var _cover_pos := Vector3.ZERO
+var _peek_pos := Vector3.ZERO
+var _cover_low := false
+var _can_peek := false
+var _cover_cd := 0.0
+var _exposed := false
+var _unseen_t := 0.0
+var _want_heal := false
+var _heal_t := 0.0
+var _crouch := false
+var _crouch_k := 0.0
+var _hitbox_y: Array[float] = []
+var _bandage_mesh: MeshInstance3D
+## 被玩家從背後壓制（處決中）
+var _held := false
+var _held_t := 0.0
 
 
 func setup(p_kind: String, p_stationary: bool, points: Array[Vector3]) -> void:
@@ -92,6 +135,7 @@ func _ready() -> void:
 	_cfg = KINDS[kind]
 	label = _cfg["label"]
 	hp = float(_cfg["hp"]) * hp_mult
+	_max_hp = hp
 	_speed = _cfg["speed"]
 	_sight = _cfg["sight"]
 	_pref = _cfg["pref"]
@@ -196,6 +240,10 @@ func _build_model() -> void:
 	_upper.add_child(_gun)
 	_muzzle = _gun.get_node("Muzzle")
 
+	# 包紮時纏在左手臂上的繃帶
+	_bandage_mesh = _part(arm_l, Vector3(0.13, 0.13, 0.2), Vector3(0, 0, -0.3), Color(0.9, 0.88, 0.8))
+	_bandage_mesh.visible = false
+
 	if kind == "sniper":
 		# 狙擊手瞄準時的紅色雷射，給玩家找掩護的提示
 		_laser = MeshInstance3D.new()
@@ -238,6 +286,7 @@ func _hitbox(shape: Shape3D, pos: Vector3, part: String) -> void:
 	a.position = pos
 	add_child(a)
 	_hitboxes.append(a)
+	_hitbox_y.append(pos.y)
 
 
 # ---------------------------------------------------------------- 對外介面
@@ -247,17 +296,62 @@ func radar_visible() -> bool:
 	return state == St.COMBAT or _radar_t > 0.0
 
 
-## 聽到槍聲：前往聲音來源調查
+## 還沒發現玩家（巡邏中，或只是聽到聲音在查看）
+func is_unaware() -> bool:
+	return state == St.PATROL or state == St.ALERT
+
+
+## pos 是否在這個敵人的背後
+func is_behind(pos: Vector3) -> bool:
+	var to := pos - global_position
+	to.y = 0.0
+	if to.length() < 0.05:
+		return false
+	return global_basis.z.dot(to.normalized()) > 0.3
+
+
+## 能不能被處決：還活著、還沒發現玩家、沒有正在被處決
+func can_be_executed() -> bool:
+	return is_unaware() and not _held
+
+
+## 聽到槍聲：前往聲音來源查看；交戰中則直接知道玩家的位置
 func hear_noise(pos: Vector3, radius: float) -> void:
-	if state == St.DEAD or state == St.COMBAT:
+	if state == St.DEAD or _held:
 		return
 	if global_position.distance_to(pos) > radius:
 		return
-	alert_to(pos + Vector3(randf_range(-2.0, 2.0), 0, randf_range(-2.0, 2.0)))
+	if state == St.COMBAT:
+		if not _sees:
+			_last_known = pos
+		return
+	alert_to(pos + Vector3(randf_range(-1.0, 1.0), 0, randf_range(-1.0, 1.0)))
+
+
+## 聽到腳步聲（玩家用跑的，沒有靜步或蹲下）。越近越容易聽到，隔著牆聲音會變小。
+func hear_step(pos: Vector3, radius: float) -> void:
+	if state == St.DEAD or _held:
+		return
+	var d := global_position.distance_to(pos)
+	if d > radius:
+		return
+	var reach := radius
+	if _blocked(get_world_3d().direct_space_state, global_position + Vector3(0, 1.5, 0), pos + Vector3(0, 1.0, 0)):
+		reach *= 0.6
+		if d > reach:
+			return
+	if state == St.COMBAT:
+		if not _sees:
+			_last_known = pos
+		return
+	_heard += lerpf(1.0, 0.45, d / reach)
+	if _heard >= 1.0:
+		_heard = 0.6
+		alert_to(pos)
 
 
 func alert_to(pos: Vector3) -> void:
-	if state == St.DEAD or state == St.COMBAT:
+	if state == St.DEAD or state == St.COMBAT or _held:
 		return
 	state = St.ALERT
 	_invest = pos
@@ -265,20 +359,46 @@ func alert_to(pos: Vector3) -> void:
 	_repath = 0.0
 
 
-## 被子彈打中。回傳 true 代表這一槍擊殺。
-func take_hit(dmg: float, part: String, dir: Vector3, from_pos: Vector3) -> bool:
+## 被打中（子彈或小刀）。回傳 true 代表這一下擊殺。
+func take_hit(dmg: float, part: String, dir: Vector3, from_pos: Vector3, cause := "shot") -> bool:
 	if state == St.DEAD:
 		return false
 	hp -= dmg
 	_flinch = 0.4
+	_hurt_t = 4.0
 	if hp <= 0.0:
-		_die(part == "head", dir)
+		death_cause = cause
+		_die(part == "head" and cause == "shot", dir)
 		return true
+	if _held:
+		return false
 	if state != St.COMBAT:
 		_last_known = from_pos
 		_enter_combat()
 		_react *= 0.6
+	elif mode == Mode.PEEK:
+		# 探頭時被打中：趕快縮回去
+		_mode_t = minf(_mode_t, 0.3)
 	return false
+
+
+## 被玩家從背後壓制：停止一切行動，等著被處決
+func hold() -> void:
+	_held = true
+	_held_t = 0.0
+	velocity = Vector3.ZERO
+	_set_laser(false, Vector3.ZERO)
+
+
+## 處決：刀子刺入的那一刻
+func execute_kill(dir: Vector3) -> void:
+	if state == St.DEAD:
+		return
+	hp = 0.0
+	death_cause = "execute"
+	Fx.blood(global_position + Vector3(0, 1.45, 0), -dir)
+	Sfx.play("stab", -3.0, 0.9)
+	_die(false, dir)
 
 
 # ---------------------------------------------------------------- 主迴圈
@@ -293,6 +413,23 @@ func _physics_process(delta: float) -> void:
 
 	_flinch = maxf(_flinch - delta, 0.0)
 	_radar_t = maxf(_radar_t - delta, 0.0)
+	_hurt_t = maxf(_hurt_t - delta, 0.0)
+	_shot_t = maxf(_shot_t - delta, 0.0)
+	_heard = maxf(_heard - delta * 0.3, 0.0)
+
+	if _held:
+		# 被壓制中：動彈不得。萬一處決沒有完成（例如玩家剛好死了）就掙脫並開戰
+		_held_t += delta
+		_moving = false
+		_stop(delta)
+		move_and_slide()
+		_animate(delta)
+		if _held_t > Player.EXEC_TIME + 0.5:
+			_held = false
+			_last_known = player.global_position
+			_enter_combat()
+		return
+
 	_think -= delta
 	if _think <= 0.0:
 		_think = 0.12
@@ -301,8 +438,10 @@ func _physics_process(delta: float) -> void:
 	_moving = false
 	match state:
 		St.PATROL:
+			_crouch = false
 			_patrol(delta)
 		St.ALERT:
+			_crouch = false
 			_alert(delta)
 		St.COMBAT:
 			_combat(delta)
@@ -318,29 +457,49 @@ func _physics_process(delta: float) -> void:
 ## 視線判定：距離、視野角度、是否被牆擋住
 func _perceive() -> void:
 	_sees = false
+	_exposed = false
 	if not player.alive:
 		return
-	var eye := global_position + Vector3(0, 1.6, 0)
+	var eye := global_position + Vector3(0, 1.6 - CROUCH_DROP * _crouch_k, 0)
 	var target := player.global_position + Vector3(0, 0.8 if player.crouching else 1.3, 0)
 	var to := target - eye
 	_dist = to.length()
 	if _dist > _sight:
 		return
-	if state != St.COMBAT and _dist > 3.0:
+	var space := get_world_3d().direct_space_state
+	if state == St.COMBAT:
+		# 躲在掩體後面時，玩家是否已經繞到看得見自己身體的位置
+		_exposed = not _blocked(space, global_position + Vector3(0, 0.7, 0), player.cam.global_position)
+	else:
+		# 還沒開戰時只看得到前方；貼身時視野比較寬，但正後方仍然是死角（可以摸到背後處決）
 		var fwd := -global_basis.z
 		var flat := Vector3(to.x, 0, to.z).normalized()
-		var limit := deg_to_rad(62.0) if state == St.PATROL else deg_to_rad(95.0)
-		if fwd.angle_to(flat) > limit:
+		var limit := 62.0 if state == St.PATROL else 95.0
+		if _dist <= 3.0:
+			limit = 110.0
+		if fwd.angle_to(flat) > deg_to_rad(limit):
 			return
-	var q := PhysicsRayQueryParameters3D.create(eye, target, 1)
-	if get_world_3d().direct_space_state.intersect_ray(q).is_empty():
+	if not _blocked(space, eye, target):
 		_sees = true
+
+
+func _blocked(space: PhysicsDirectSpaceState3D, from: Vector3, to: Vector3) -> bool:
+	return not space.intersect_ray(PhysicsRayQueryParameters3D.create(from, to, 1)).is_empty()
+
+
+func _flat(v: Vector3) -> Vector3:
+	return Vector3(v.x, 0.0, v.z)
 
 
 func _patrol(delta: float) -> void:
 	if _sees:
-		# 越近越快被發現
-		_awareness += delta * lerpf(5.0, 1.3, clampf(_dist / _sight, 0.0, 1.0))
+		# 越近越快被發現；玩家蹲著或慢慢走比較不顯眼，用跑的最容易被看到
+		var rate := lerpf(5.0, 1.3, clampf(_dist / _sight, 0.0, 1.0))
+		if player.crouching or player.speed_ratio() < 0.55:
+			rate *= 0.6
+		elif player.speed_ratio() > 0.8:
+			rate *= 1.4
+		_awareness += delta * rate
 		_face(player.global_position - global_position, delta, 4.0)
 		_stop(delta)
 		if _awareness >= 1.0:
@@ -381,6 +540,10 @@ func _enter_combat() -> void:
 	_shot_t = 0.0
 	_lost_t = 0.0
 	_strafe_t = 0.0
+	mode = Mode.OPEN
+	_cover_ok = false
+	_cover_cd = randf_range(0.1, 0.6)
+	_want_heal = false
 	# 通知附近的同伴
 	for n in get_tree().get_nodes_in_group("enemies"):
 		var e := n as Enemy
@@ -388,41 +551,326 @@ func _enter_combat() -> void:
 			e.alert_to(_last_known)
 
 
+## 脫離交戰：回到警戒狀態，去最後看到玩家的位置搜索
+func _leave_combat(next: St) -> void:
+	state = next
+	mode = Mode.OPEN
+	_cover_ok = false
+	_crouch = false
+	_invest = _last_known
+	_wait = randf_range(2.5, 4.0)
+	_awareness = 0.0
+	_bandage_mesh.visible = false
+	_set_laser(false, Vector3.ZERO)
+
+
 func _combat(delta: float) -> void:
 	if not player.alive:
-		state = St.PATROL
-		_set_laser(false, Vector3.ZERO)
+		_leave_combat(St.PATROL)
 		return
 	_react -= delta
+	_cover_cd -= delta
 	if _sees:
 		_last_known = player.global_position
 		_lost_t = 0.0
-		var to := player.global_position - global_position
-		_face(to, delta, 7.0)
-		if stationary:
-			_stop(delta)
-		elif _dist > _pref * 1.25:
+	else:
+		_lost_t += delta
+	if _lost_t > 14.0:
+		_leave_combat(St.ALERT)
+		return
+	if mode != Mode.HEAL:
+		_want_heal = bandages > 0 and hp < _max_hp * HEAL_BELOW
+	if _laser != null:
+		_set_laser(_sees and _crouch_k < 0.3,
+			player.global_position + Vector3(0, 0.8 if player.crouching else 1.2, 0))
+
+	match mode:
+		Mode.HEAL:
+			_combat_heal(delta)
+		Mode.TO_COVER:
+			_combat_to_cover(delta)
+		Mode.HIDE:
+			_combat_hide(delta)
+		Mode.PEEK:
+			_combat_peek(delta)
+		_:
+			if stationary:
+				_combat_still(delta)
+			else:
+				_combat_open(delta)
+
+
+## 看得到玩家、反應時間過了、槍口也對準了才開槍
+func _try_shoot() -> void:
+	if not _sees or _react > 0.0:
+		return
+	var to := _flat(player.global_position - global_position)
+	if to.length() < 0.01 or (-global_basis.z).angle_to(to.normalized()) < deg_to_rad(14.0):
+		_shoot()
+
+
+func _go_to_cover(purpose: String) -> bool:
+	_cover_cd = randf_range(1.8, 2.6)
+	if not _find_cover(purpose):
+		return false
+	mode = Mode.TO_COVER
+	_mode_t = 7.0
+	return true
+
+
+## 空地對射（附近沒有掩體時）：保持在慣用距離，玩家逼近就後退，不會貼到玩家臉上
+func _combat_open(delta: float) -> void:
+	_crouch = false
+	if _cover_cd <= 0.0:
+		var purpose := "fight"
+		if _want_heal:
+			purpose = "heal"
+		elif _lost_t > 3.0:
+			purpose = "advance"
+		if _go_to_cover(purpose):
+			return
+	if _want_heal and _lost_t > 0.6:
+		_start_heal()
+		return
+	if _sees:
+		_face(player.global_position - global_position, delta, 7.0)
+		if _dist > _pref * 1.25:
 			_nav_move(player.global_position, _speed, delta)
+		elif _dist < maxf(_pref * 0.55, 4.0):
+			_back_off(delta)
 		else:
 			_strafe(delta)
-		var flat := Vector3(to.x, 0, to.z).normalized()
-		var aligned := (-global_basis.z).angle_to(flat) < deg_to_rad(14.0)
-		if _laser != null:
-			_set_laser(true, player.global_position + Vector3(0, 0.8 if player.crouching else 1.2, 0))
-		if _react <= 0.0 and aligned:
-			_shoot(delta)
-	else:
-		_set_laser(false, Vector3.ZERO)
-		_lost_t += delta
-		var arrived := true
-		if _lost_t > 0.8:
-			arrived = _nav_move(_last_known, _speed, delta)
-		else:
+		_try_shoot()
+	elif _lost_t > 1.5:
+		# 視線斷了：等一下再往最後看到玩家的位置推進，但不會一路衝到那個位置上
+		var close := _flat(_last_known - global_position).length() < 5.0
+		if close:
 			_stop(delta)
-		if _lost_t > 8.0 or (arrived and _lost_t > 3.0):
-			state = St.ALERT
-			_invest = _last_known
-			_wait = randf_range(2.5, 4.0)
+			_face(_last_known - global_position, delta, 5.0)
+		if (close or _nav_move(_last_known, _speed * 0.85, delta)) and _lost_t > 5.0:
+			_leave_combat(St.ALERT)
+	else:
+		_stop(delta)
+
+
+## 定點的敵人（瞭望塔上的狙擊手等）：不離開崗位，被打中後會在兩次射擊之間蹲下
+func _combat_still(delta: float) -> void:
+	_stop(delta)
+	if _want_heal:
+		_start_heal()
+		return
+	_crouch = _hurt_t > 0.0 and _shot_t > 0.45 and _burst_left <= 0
+	if _sees:
+		_face(player.global_position - global_position, delta, 7.0)
+		_try_shoot()
+
+
+func _back_off(delta: float) -> void:
+	var away := _flat(global_position - player.global_position)
+	if away.length() < 0.01:
+		_stop(delta)
+		return
+	var want := global_position + away.normalized() * 3.5
+	var target := NavigationServer3D.map_get_closest_point(_nav.get_navigation_map(), want)
+	_nav_move(target, _speed * 0.8, delta)
+
+
+## 跑向掩體（途中看得到玩家就邊跑邊開槍，但比較不準）
+func _combat_to_cover(delta: float) -> void:
+	_crouch = false
+	_mode_t -= delta
+	var arrived := _nav_move(_cover_pos, _speed, delta)
+	if _sees:
+		_face(player.global_position - global_position, delta, 7.0)
+		_try_shoot()
+	if arrived or _flat(_cover_pos - global_position).length() < 0.6:
+		if _want_heal:
+			_start_heal()
+		else:
+			mode = Mode.HIDE
+			_mode_t = randf_range(0.5, 1.4)
+	elif _mode_t <= 0.0:
+		mode = Mode.OPEN
+		_cover_ok = false
+
+
+## 蹲在掩體後面。時間到就探頭射擊；被繞到側面就換掩體；太久沒看到玩家就往前推進。
+func _combat_hide(delta: float) -> void:
+	var off := _flat(_cover_pos - global_position)
+	if off.length() > 0.3:
+		_hvel(off.normalized() * minf(_speed, off.length() * 6.0), delta)
+		_moving = true
+		_crouch = off.length() < 1.0
+	else:
+		_stop(delta)
+		_crouch = true
+	_mode_t -= delta
+	if _exposed:
+		_last_known = player.global_position
+	_face(_last_known - global_position, delta, 5.0)
+	if _exposed and _cover_cd <= 0.0:
+		if not _go_to_cover("heal" if _want_heal else "fight"):
+			mode = Mode.OPEN
+			_cover_ok = false
+		return
+	if _mode_t > 0.0:
+		return
+	if _want_heal:
+		_start_heal()
+	elif _lost_t > 4.0:
+		if not _go_to_cover("advance"):
+			mode = Mode.OPEN
+			_cover_ok = false
+	elif _can_peek:
+		mode = Mode.PEEK
+		_mode_t = randf_range(1.6, 2.8)
+		_unseen_t = 0.0
+		_burst_left = 0
+		_shot_t = maxf(_shot_t, randf_range(0.25, 0.5))
+	else:
+		mode = Mode.OPEN
+
+
+## 探頭射擊：矮掩體直接站起來打，牆角則往旁邊跨一步；打一兩輪就縮回去
+func _combat_peek(delta: float) -> void:
+	_crouch = false
+	var off := _flat(_peek_pos - global_position)
+	if not _cover_low and off.length() > 0.25:
+		_hvel(off.normalized() * _speed * 0.8, delta)
+		_moving = true
+	else:
+		_stop(delta)
+	var look := player.global_position if _sees else _last_known
+	_face(look - global_position, delta, 7.0)
+	_try_shoot()
+	_unseen_t = 0.0 if _sees else _unseen_t + delta
+	_mode_t -= delta
+	if _unseen_t > 1.2:
+		# 探出來卻看不到人：玩家換位置了，重新找掩體
+		mode = Mode.HIDE
+		_mode_t = 0.3
+		if _cover_cd <= 0.0:
+			_go_to_cover("advance" if _lost_t > 3.0 else "fight")
+	elif _mode_t <= 0.0 and _burst_left <= 0:
+		mode = Mode.HIDE
+		_mode_t = randf_range(0.7, 1.8)
+
+
+func _start_heal() -> void:
+	mode = Mode.HEAL
+	_heal_t = HEAL_TIME
+	_crouch = true
+	_bandage_mesh.visible = true
+	Sfx.play_at("bandage", global_position + Vector3(0, 1, 0), -2.0)
+
+
+## 蹲著包紮：期間不能開槍也不能移動，被打也不會中斷
+func _combat_heal(delta: float) -> void:
+	_stop(delta)
+	_crouch = true
+	_heal_t -= delta
+	if _heal_t > 0.0:
+		return
+	bandages -= 1
+	hp = minf(hp + HEAL_AMOUNT, _max_hp)
+	_want_heal = false
+	_bandage_mesh.visible = false
+	mode = Mode.HIDE if _cover_ok else Mode.OPEN
+	_mode_t = randf_range(0.3, 0.8)
+
+
+## 在周圍找一個掩體：蹲下後玩家打不到，而且能探頭（站起來或往旁邊跨一步）還擊。
+## purpose："fight" 找適合交戰距離的、"advance" 找更靠近玩家的、"heal" 找最隱蔽的。
+func _find_cover(purpose: String) -> bool:
+	var nav_map := _nav.get_navigation_map()
+	if NavigationServer3D.map_get_iteration_id(nav_map) == 0:
+		return false
+	var space := get_world_3d().direct_space_state
+	var origin := global_position
+	var threat := _last_known
+	var threat_eye := threat + Vector3(0, 1.5, 0)
+	var threat_chest := threat + Vector3(0, 1.1, 0)
+	var here_d := _flat(origin - threat).length()
+	var best := -INF
+	var found := false
+	for radius in COVER_RINGS:
+		var start := randf() * TAU
+		for k in 10:
+			var ang := start + TAU * k / 10.0
+			var c := origin + Vector3(cos(ang), 0.0, sin(ang)) * radius
+			var p := NavigationServer3D.map_get_closest_point(nav_map, c)
+			if _flat(p - c).length() > 1.0 or absf(p.y - origin.y) > 2.0:
+				continue
+			var d := _flat(p - threat).length()
+			if d < 4.5:
+				continue
+			# 蹲下後，腿和胸口都要被擋住
+			if not _blocked(space, p + Vector3(0, 0.45, 0), threat_eye) \
+					or not _blocked(space, p + Vector3(0, 0.95, 0), threat_eye):
+				continue
+			if _taken(p):
+				continue
+			var full := _blocked(space, p + Vector3(0, 1.3, 0), threat_eye)
+			# 矮掩體：站起來就能越過去開槍
+			var low := not _blocked(space, p + Vector3(0, 1.55, 0), threat_chest)
+			var peek := p
+			var can_shoot := low
+			if not low:
+				# 牆角：往左或往右跨一步能看到玩家
+				var side := Vector3(threat.z - p.z, 0.0, p.x - threat.x).normalized()
+				for s in [1.0, -1.0]:
+					var sign_f: float = s
+					var want := p + side * (1.4 * sign_f)
+					var q := NavigationServer3D.map_get_closest_point(nav_map, want)
+					if _flat(q - want).length() > 0.5 or absf(q.y - p.y) > 0.5:
+						continue
+					if _blocked(space, p + Vector3(0, 1.0, 0), q + Vector3(0, 1.0, 0)):
+						continue
+					if _blocked(space, q + Vector3(0, 1.55, 0), threat_chest):
+						continue
+					peek = q
+					can_shoot = true
+					break
+			var score := -_flat(p - origin).length() * 0.35
+			if full:
+				score += 2.0
+			if purpose == "heal":
+				score += minf(d, 25.0) * 0.1
+				if full:
+					score += 3.0
+			else:
+				if not can_shoot:
+					continue
+				if purpose == "advance":
+					if d > here_d - 1.5:
+						continue
+					score += (here_d - d) * 0.5 - absf(d - _pref) * 0.15
+				else:
+					score -= absf(d - _pref) * 0.3
+					if low:
+						score += 1.0
+			if score > best:
+				best = score
+				found = true
+				_cover_pos = p
+				_peek_pos = peek
+				_cover_low = low
+				_can_peek = can_shoot
+	_cover_ok = found
+	return found
+
+
+## 這個位置是不是已經被別的同伴佔了
+func _taken(p: Vector3) -> bool:
+	for n in get_tree().get_nodes_in_group("enemies"):
+		var e := n as Enemy
+		if e == null or e == self:
+			continue
+		if _flat(e.global_position - p).length() < 1.1:
+			return true
+		if e._cover_ok and _flat(e._cover_pos - p).length() < 1.6:
+			return true
+	return false
 
 
 func _strafe(delta: float) -> void:
@@ -438,8 +886,7 @@ func _strafe(delta: float) -> void:
 	_moving = true
 
 
-func _shoot(delta: float) -> void:
-	_shot_t -= delta
+func _shoot() -> void:
 	if _shot_t > 0.0:
 		return
 	if _burst_left <= 0:
@@ -453,7 +900,7 @@ func _shoot(delta: float) -> void:
 
 
 func _fire() -> void:
-	var eye := global_position + Vector3(0, 1.55, 0)
+	var eye := global_position + Vector3(0, 1.55 - CROUCH_DROP * _crouch_k, 0)
 	var muzzle := _muzzle.global_position
 	var target := player.global_position + Vector3(0, 0.75 if player.crouching else 1.15, 0)
 	var base := (target - eye).normalized()
@@ -577,17 +1024,30 @@ func _animate(delta: float) -> void:
 	var ratio := clampf(hs / 3.6, 0.0, 1.3)
 	_anim_t += delta * (2.0 + hs * 2.4)
 	var swing := sin(_anim_t) * 0.6 * ratio
-	_leg_l.rotation.x = swing
-	_leg_r.rotation.x = -swing
-	_model.position.y = absf(sin(_anim_t)) * 0.035 * ratio
+	# 蹲下：身體降低，兩腿一前一後跪低；受擊判定區跟著降低
+	_crouch_k = lerpf(_crouch_k, 1.0 if _crouch else 0.0, 1.0 - exp(-9.0 * delta))
+	var ck := _crouch_k
+	_leg_l.rotation.x = swing * (1.0 - ck) + 1.02 * ck
+	_leg_r.rotation.x = -swing * (1.0 - ck) - 1.02 * ck
+	_model.position.y = absf(sin(_anim_t)) * 0.035 * ratio - CROUCH_DROP * ck
+	_hitboxes[0].position.y = _hitbox_y[0] - CROUCH_DROP * ck
+	_hitboxes[1].position.y = _hitbox_y[1] - CROUCH_DROP * ck
 	# 交戰時槍口上下對準玩家
 	var pitch := 0.0
-	if state == St.COMBAT and player != null:
-		var to := player.global_position + Vector3(0, 1.1, 0) - (global_position + Vector3(0, 1.36, 0))
+	var lean := 0.0
+	if _held:
+		# 被從背後壓制：身體後仰、雙手亂揮
+		pitch = 0.6 + sin(_held_t * 26.0) * 0.25
+		lean = -0.2
+	elif state == St.COMBAT and mode == Mode.HEAL:
+		pitch = -0.95
+	elif state == St.COMBAT and player != null:
+		var to := player.global_position + Vector3(0, 1.1, 0) - (global_position + Vector3(0, 1.36 - CROUCH_DROP * ck, 0))
 		pitch = clampf(atan2(to.y, Vector2(to.x, to.z).length()), -0.7, 0.7)
 	elif state == St.PATROL:
 		pitch = -0.35
 	_upper.rotation.x = lerpf(_upper.rotation.x, pitch, 1.0 - exp(-8.0 * delta))
+	_model.rotation.x = lerpf(_model.rotation.x, lean, 1.0 - exp(-12.0 * delta))
 	if _flinch > 0.0:
 		_model.rotation.z = sin(_flinch * 30.0) * 0.04
 	else:
@@ -605,6 +1065,9 @@ func _die(headshot: bool, dir: Vector3) -> void:
 	for a in _hitboxes:
 		a.collision_layer = 0
 	_set_laser(false, Vector3.ZERO)
+	_held = false
+	_cover_ok = false
+	_bandage_mesh.visible = false
 	died.emit(self, headshot)
 	Sfx.play_at("flesh", global_position + Vector3(0, 1, 0), -2.0, 0.7)
 

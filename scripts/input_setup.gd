@@ -18,6 +18,9 @@ static func ensure() -> void:
 	_keys("weapon_2", [KEY_2])
 	_keys("weapon_3", [KEY_3])
 	_keys("weapon_4", [KEY_4])
+	_keys("weapon_5", [KEY_5])
+	_keys("bandage", [KEY_Q])
+	_keys("interact", [KEY_E])
 	_keys("pause", [KEY_ESCAPE, KEY_P])
 	_keys("fire", [])
 	_keys("aim", [])
@@ -42,7 +45,7 @@ static func set_mouse_actions(enabled: bool) -> void:
 
 
 static func release_all() -> void:
-	for a in ["fire", "aim", "reload", "jump", "crouch", "walk",
+	for a in ["fire", "aim", "reload", "jump", "crouch", "walk", "bandage", "interact",
 			"move_forward", "move_back", "move_left", "move_right"]:
 		Input.action_release(a)
 

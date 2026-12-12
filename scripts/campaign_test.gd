@@ -67,6 +67,8 @@ func _run() -> void:
 	await _snap("w02_map")
 	_check("new run: gold=%d satiety=%d" % [Campaign.gold, Campaign.satiety],
 		Campaign.gold == Campaign.START_GOLD and Campaign.satiety == Campaign.START_SATIETY)
+	_check("new run: pistol has 48 rounds, %d bandage" % Campaign.bandages,
+		int(Campaign.ammo.get("pistol", 0)) == 48 and Campaign.bandages == Campaign.START_BANDAGES)
 	_check("only neighbours attackable",
 		Campaign.can_attack("sandwell") and Campaign.can_attack("rusttown")
 		and not Campaign.can_attack("blackrye") and not Campaign.can_attack("granary"))
@@ -95,12 +97,27 @@ func _run() -> void:
 	_check("sandwell conquered, neighbours unlocked",
 		Campaign.is_conquered("sandwell") and Campaign.can_attack("blackrye") and Campaign.can_attack("saltridge"))
 
+	# 第一場把手槍子彈打光、繃帶用掉了：都要花錢補
+	_check("spent pistol ammo and bandage carried back (ammo=%d bandages=%d)" % [
+		int(Campaign.ammo.get("pistol", -1)), Campaign.bandages],
+		int(Campaign.ammo.get("pistol", -1)) == 0 and Campaign.bandages == 0)
+	print("[ctest] gold after the first battle: ", Campaign.gold)
+	Campaign.gold += 3000
+	Campaign.changed.emit()
+	var gold_a := Campaign.gold
+	_check("buy pistol ammo", Campaign.buy_ammo("pistol") and int(Campaign.ammo["pistol"]) == 12
+		and Campaign.gold == gold_a - 12)
+	_check("buy bandage", Campaign.buy_bandage() and Campaign.bandages == 1
+		and Campaign.gold == gold_a - 12 - Campaign.BANDAGE_PRICE)
+	_map().show_supply()
+	await _wait(0.2)
+	await _snap("w06b_supply_bandage")
+	_map().close_modal()
+
 	# 用第一場的賞金買東西
 	var gold0 := Campaign.gold
 	_check("buy shotgun", Campaign.buy_weapon("shotgun") and Campaign.gold == gold0 - 220)
 	_check("shotgun comes with ammo", int(Campaign.ammo.get("shotgun", 0)) == 21)
-	Campaign.gold += 3000
-	Campaign.changed.emit()
 	_check("buy rifle + sniper", Campaign.buy_weapon("rifle") and Campaign.buy_weapon("sniper"))
 	_check("cannot buy a gun twice", not Campaign.buy_weapon("rifle"))
 	var before := Campaign.weapon_list()[1]
@@ -116,6 +133,8 @@ func _run() -> void:
 	var price0 := Campaign.food_price(0)
 	_check("buy food", Campaign.buy_food(0) and Campaign.satiety == mini(sat0 + 20, 100))
 	_check("food gets pricier", Campaign.food_price(0) > price0)
+	_check("bandages cap at %d" % Campaign.BANDAGE_MAX, Campaign.buy_bandage() and Campaign.buy_bandage()
+		and not Campaign.buy_bandage() and Campaign.bandages == Campaign.BANDAGE_MAX)
 	_map().show_armory()
 	await _wait(0.2)
 	await _snap("w07_armory_bought")
@@ -186,6 +205,220 @@ func _run() -> void:
 	get_tree().quit(1 if _fails > 0 else 0)
 
 
+func _press(action: String, on: bool) -> void:
+	var ev := InputEventAction.new()
+	ev.action = action
+	ev.pressed = on
+	Input.parse_input_event(ev)
+
+
+func _tap(action: String, hold := 0.08) -> void:
+	_press(action, true)
+	await _wait(hold)
+	_press(action, false)
+
+
+## 找一個還沒發現玩家、背後 dist 公尺處有空地可站、中間沒有東西擋住的敵人，並讓他停在原地
+func _unaware_enemy(g: Game, dist: float, skip: Array) -> Enemy:
+	var space := g.get_world_3d().direct_space_state
+	for n in get_tree().get_nodes_in_group("enemies"):
+		var e := n as Enemy
+		if e.state != Enemy.St.PATROL or skip.has(e):
+			continue
+		# 從敵人往背後量：要有 dist + 0.6 公尺的淨空（腳邊與胸口高度都沒有東西），而且地面是平的
+		var back := e.global_basis.z
+		var clear := true
+		for h in [0.3, 1.2]:
+			var from := e.global_position + Vector3(0, float(h), 0)
+			if not space.intersect_ray(PhysicsRayQueryParameters3D.create(from, from + back * (dist + 0.6), 1)).is_empty():
+				clear = false
+		var spot := e.global_position + back * dist
+		var down := space.intersect_ray(PhysicsRayQueryParameters3D.create(spot + Vector3(0, 0.5, 0), spot + Vector3(0, -0.5, 0), 1))
+		if not clear or down.is_empty() or absf(float(down["position"].y) - e.global_position.y) > 0.15:
+			continue
+		e.stationary = true
+		return e
+	return null
+
+
+## 把玩家放到敵人正後方 dist 公尺，面向敵人
+func _stand_behind(g: Game, e: Enemy, dist: float, pitch_deg: float) -> void:
+	var pos := e.global_position + e.global_basis.z * dist
+	g._look(pos + Vector3(0, 0.05, 0), rad_to_deg(e.rotation.y), pitch_deg)
+
+
+## 第一場戰鬥裡測試：處決、小刀、腳步聲、繃帶、子彈打光
+func _test_stealth(g: Game) -> void:
+	var pl := g.player
+	var ws := pl.weapons
+	var used: Array = []
+
+	# ---------- 處決 ----------
+	var e := _unaware_enemy(g, 1.1, used)
+	_check("stealth: found an unaware enemy to sneak up on", e != null)
+	if e != null:
+		used.append(e)
+		await _wait(0.3)
+		_stand_behind(g, e, 1.1, -4.0)
+		await _wait(0.25)
+		await _snap("b0_s1_behind_enemy")
+		_check("execute: prompt appears behind an unaware enemy", pl.execute_target() == e)
+		await _tap("interact")
+		await _wait(0.25)
+		_check("execute: animation running, enemy held, player invulnerable", pl.executing and e._held)
+		await _snap("b0_s2_execute_grab")
+		await _wait(0.3)
+		await _snap("b0_s3_execute_stab")
+		_check("execute: enemy dies at the stab", e.state == Enemy.St.DEAD and e.death_cause == "execute")
+		await _wait(0.9)
+		_check("execute: control returns, pistol back in hand, kill counted",
+			not pl.executing and ws.current == 0 and g.kills == 1)
+
+	# ---------- 小刀背刺 ----------
+	ws.switch_to(ws.knife_index)
+	await _wait(0.5)
+	_check("knife: can be drawn", ws.current_data().melee)
+	e = _unaware_enemy(g, 1.2, used)
+	_check("knife: found a second unaware enemy", e != null)
+	if e != null:
+		used.append(e)
+		await _wait(0.3)
+		_stand_behind(g, e, 1.2, -15.0)
+		await _wait(0.25)
+		await _snap("b0_s4_knife_ready")
+		await _tap("fire")
+		await _wait(0.12)
+		await _snap("b0_s5_knife_stab")
+		await _wait(0.3)
+		_check("knife: backstab kills an unaware enemy in one hit (state %d, cause %s)" % [e.state, e.death_cause],
+			e.state == Enemy.St.DEAD and e.death_cause == "knife")
+	ws.switch_to(0)
+	await _wait(0.5)
+
+	# ---------- 腳步聲 ----------
+	# 其他敵人先暫停，免得他們看到玩家後通知目標，干擾測試
+	e = _unaware_enemy(g, 9.0, used)
+	_check("hearing: found an enemy with a clear approach from behind", e != null)
+	if e != null:
+		used.append(e)
+		for n in get_tree().get_nodes_in_group("enemies"):
+			if n != e:
+				n.set_physics_process(false)
+		await _wait(0.3)
+		_stand_behind(g, e, 9.0, 0.0)
+		await _wait(0.25)
+		_press("walk", true)
+		_press("move_forward", true)
+		await _wait(1.0)
+		_press("move_forward", false)
+		await _wait(0.1)
+		_check("hearing: sneaking with Shift is not heard (dist %.1f m, state %d)" % [
+			pl.global_position.distance_to(e.global_position), e.state], e.state == Enemy.St.PATROL)
+		_press("walk", false)
+		await _wait(0.1)
+		_press("move_forward", true)
+		await _wait(0.9)
+		_press("move_forward", false)
+		await _wait(0.2)
+		_check("hearing: running footsteps alert the enemy (dist %.1f m, state %d)" % [
+			pl.global_position.distance_to(e.global_position), e.state], e.state != Enemy.St.PATROL)
+		# 已經發現玩家的敵人不能被處決
+		e.take_hit(0.0, "body", Vector3.FORWARD, pl.global_position)
+		_stand_behind(g, e, 1.1, -4.0)
+		await _wait(0.2)
+		_check("execute: not possible once the enemy has found you", pl.execute_target() == null)
+		e.stationary = false
+		for n in get_tree().get_nodes_in_group("enemies"):
+			n.set_physics_process(true)
+
+	# ---------- 繃帶 ----------
+	g._look(g.level.player_spawn, rad_to_deg(g.level.player_yaw), 0.0)
+	await _wait(0.3)
+	pl.hp = 40
+	var b0 := pl.bandages
+	var shots0 := ws.shots_total
+	await _tap("bandage")
+	await _wait(1.0)
+	await _tap("fire", 0.2)
+	_check("bandage: takes time and blocks shooting (hp %d)" % pl.hp,
+		pl.bandaging and pl.hp == 40 and ws.shots_total == shots0)
+	await _snap("b0_s6_bandaging")
+	await _wait(1.6)
+	_check("bandage: +30 hp after 2.5 s (hp %d, left %d)" % [pl.hp, pl.bandages],
+		not pl.bandaging and pl.hp == 70 and pl.bandages == b0 - 1)
+	await _tap("bandage")
+	await _wait(0.2)
+	_check("bandage: cannot use one you do not have", not pl.bandaging)
+
+	# ---------- 子彈打光 ----------
+	ws.mags[0] = 0
+	ws.reserves[0] = 0
+	await _tap("fire")
+	await _wait(0.7)
+	_check("out of ammo: only the knife is left", ws.current == ws.knife_index)
+	await _snap("b0_s7_knife_only")
+
+
+## 讓所有敵人進入交戰，觀察一段時間：會不會找掩體、會不會衝到玩家臉上、受傷會不會包紮
+func _test_combat(g: Game, id: String, tag: String) -> void:
+	var pl := g.player
+	var spot := Vector3(0, 0.1, 10)
+	match str(g.cfg["map"]):
+		"town":
+			spot = Vector3(0, 0.1, 19)
+		"farm":
+			spot = Vector3(0, 0.1, 6)
+	g._look(spot, 0.0, 0.0)
+	await _wait(0.3)
+	var list: Array[Enemy] = []
+	var patient: Enemy = null
+	for n in get_tree().get_nodes_in_group("enemies"):
+		var e := n as Enemy
+		list.append(e)
+		e.take_hit(0.0, "body", Vector3.FORWARD, pl.global_position)
+		if patient == null and not e.stationary:
+			patient = e
+	var hp0 := 0.0
+	if patient != null:
+		patient.bandages = 1
+		patient.hp = patient._max_hp * 0.3
+		hp0 = patient.hp
+	var in_cover: Dictionary = {}
+	var nearest := 999.0
+	var nearest_who := ""
+	var dmg0 := pl.damage_taken
+	for step in 52:
+		await _wait(0.25)
+		for e in list:
+			if not is_instance_valid(e) or e.state == Enemy.St.DEAD:
+				continue
+			if e.state == Enemy.St.COMBAT and (e.mode == Enemy.Mode.HIDE or e.mode == Enemy.Mode.PEEK):
+				in_cover[e] = true
+			# 前 3 秒不算：玩家是瞬間移動過來的，剛好站在旁邊的敵人需要時間退開
+			var dist := e.global_position.distance_to(pl.global_position)
+			if step >= 12 and dist < nearest:
+				nearest = dist
+				nearest_who = "%s mode %d at step %d" % [e.kind, e.mode, step]
+		if step == 30:
+			await _snap(tag + "_5_combat")
+	var mobile := 0
+	var line := ""
+	for e in list:
+		if not is_instance_valid(e) or e.state == Enemy.St.DEAD:
+			continue
+		if not e.stationary:
+			mobile += 1
+		line += "%s:s%dm%d(%.0fm) " % [e.kind.substr(0, 2), e.state, e.mode, e.global_position.distance_to(pl.global_position)]
+	print("[ctest] ", id, " combat 13s: ", line, "| used cover ", in_cover.size(), "/", mobile,
+		" closest ", snappedf(nearest, 0.1), "m dmg_taken ", pl.damage_taken - dmg0)
+	_check("%s: %d of %d mobile enemies fought from cover" % [id, in_cover.size(), mobile],
+		in_cover.size() * 2 >= mobile)
+	_check("%s: nobody runs into the player's face (closest %.1f m: %s)" % [id, nearest, nearest_who], nearest >= 3.0)
+	if patient != null and is_instance_valid(patient):
+		_check("%s: wounded enemy hid and bandaged itself (hp %.0f -> %.0f)" % [id, hp0, patient.hp],
+			patient.bandages == 0 and patient.hp >= hp0 + 25.0)
+
+
 ## 打一場：檢查部署、導航與結算，並截圖
 func _battle(id: String, index: int, pistol_only: bool) -> void:
 	var n := Campaign.nation(id)
@@ -209,10 +442,14 @@ func _battle(id: String, index: int, pistol_only: bool) -> void:
 	await _wait(0.8)
 	await _snap(tag + "_1_spawn")
 	if pistol_only:
-		_check("pistol only at start", ws.owned == [true, false, false, false] and ws.current == 0)
+		_check("pistol + knife only at start", ws.owned == [true, false, false, false, true] and ws.current == 0)
+		_check("pistol starts with 12 / 36", ws.mags[0] == 12 and ws.reserves[0] == 36)
 		ws.switch_to(1)
 		await _wait(0.5)
 		_check("cannot switch to an unowned gun", ws.current == 0)
+		await _test_stealth(g)
+	else:
+		_check("%s: bandages carried into battle (%d)" % [id, g.player.bandages], g.player.bandages == Campaign.bandages)
 
 	# 俯視全圖
 	var top := Camera3D.new()
@@ -314,12 +551,28 @@ func _battle(id: String, index: int, pistol_only: bool) -> void:
 	_check("%s: %d of %d mobile enemies moved" % [id, moved, movers], moved >= movers - 1)
 	_check("%s: nobody fell out of the map" % id, fell == 0)
 
+	await _test_combat(g, id, tag)
+
 	# 殲滅所有敵人 → 結算
 	for e in get_tree().get_nodes_in_group("enemies"):
 		var en := e as Enemy
 		if en.state != Enemy.St.DEAD:
 			en.take_hit(9999.0, "body", Vector3.FORWARD, g.player.global_position)
-	await _wait(2.4)
+	await _wait(0.3)
+	# 掉落物只會有彈藥或糧食
+	var drops := {"ammo": 0, "food": 0}
+	var bad_drop := ""
+	for ch in g.world.get_children():
+		var pk := ch as Pickup
+		if pk == null:
+			continue
+		if drops.has(pk.kind):
+			drops[pk.kind] = int(drops[pk.kind]) + 1
+		else:
+			bad_drop += pk.kind + " "
+	print("[ctest] ", id, " drops from ", g.kills, " kills: ", drops)
+	_check("%s: enemies drop only ammo or food %s" % [id, bad_drop], bad_drop == "")
+	await _wait(2.1)
 	await _snap(tag + "_4_result")
 	var expect := int(n["reward"]) + g.kills * Campaign.KILL_GOLD + g.headshot_kills * Campaign.HEADSHOT_GOLD
 	print("[ctest] ", id, " result: gold ", gold0, " -> ", Campaign.gold, " (expect +", expect, "), satiety=",

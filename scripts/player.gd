@@ -6,6 +6,24 @@ extends CharacterBody3D
 signal died
 signal health_changed(hp: int)
 signal damaged(from_pos: Vector3)
+## 包紮完成（回復了 amount 生命）
+signal bandaged(amount: int)
+## 處決了一名敵人
+signal executed(enemy: Enemy)
+
+## 繃帶：包紮需要的時間（秒）與回復的生命
+const BANDAGE_TIME := 2.5
+const BANDAGE_HEAL := 30
+## 處決：整段動畫的長度，以及刀子刺入（敵人死亡）的時間點
+const EXEC_TIME := 1.25
+const EXEC_KILL_AT := 0.5
+## 可以處決的距離（公尺）
+const EXEC_RANGE := 2.3
+## 跑步腳步聲、跳躍落地聲能被多遠的敵人聽見（公尺）。靜步與蹲下移動沒有聲音。
+const STEP_NOISE := 12.0
+const LAND_NOISE := 10.0
+## 移動速度超過這個值才算「跑」，會發出腳步聲（靜步 2.8、蹲走 2.3 都低於它）
+const STEP_SPEED := 3.4
 
 const EYE_STAND := 1.62
 const EYE_CROUCH := 1.05
@@ -37,6 +55,16 @@ var damage_taken := 0
 var speed_scale := 1.0
 ## 掉出地圖時送回的位置
 var spawn_pos := Vector3(0, 1, 26)
+## 身上的繃帶數量
+var bandages := 0
+var bandaging := false
+## 正在處決敵人（期間無敵、不能操作）
+var executing := false
+
+var _bandage_t := 0.0
+var _exec_t := 0.0
+var _exec_target: Enemy
+var _exec_done := false
 
 ## 後座力：target 是累積的目標偏移，current 會快速追上 target（單位：度；x 上跳、y 水平）
 var recoil_target := Vector2.ZERO
@@ -99,10 +127,135 @@ func _unhandled_input(event: InputEvent) -> void:
 		var motion: InputEventMouseMotion = event
 		var rel := motion.screen_relative
 		add_look(rel.x * mouse_sens * sens_scale, rel.y * mouse_sens * sens_scale)
+	elif event.is_action_pressed("bandage"):
+		use_bandage()
+	elif event.is_action_pressed("interact"):
+		try_execute()
+
+
+## 正在包紮或處決：不能開槍、換彈、切槍
+func busy() -> bool:
+	return bandaging or executing
+
+
+# ---------------------------------------------------------------- 繃帶
+
+## 開始包紮。包紮期間不能開槍、移動變慢，受傷不會中斷；完成後回復生命。
+func use_bandage() -> bool:
+	if not alive or not input_enabled or busy() or bandages <= 0 or hp >= max_hp:
+		return false
+	weapons.interrupt()
+	bandaging = true
+	_bandage_t = 0.0
+	Sfx.play("bandage", -4.0)
+	return true
+
+
+## 包紮進度 0~1；沒有在包紮時回傳 -1
+func bandage_progress() -> float:
+	return clampf(_bandage_t / BANDAGE_TIME, 0.0, 1.0) if bandaging else -1.0
+
+
+func _update_bandage(delta: float) -> void:
+	if not bandaging:
+		return
+	if not alive:
+		bandaging = false
+		return
+	var before := _bandage_t
+	_bandage_t += delta
+	if before < BANDAGE_TIME * 0.5 and _bandage_t >= BANDAGE_TIME * 0.5:
+		Sfx.play("bandage", -5.0, 1.15)
+	if _bandage_t >= BANDAGE_TIME:
+		bandaging = false
+		bandages -= 1
+		var was := hp
+		hp = mini(hp + BANDAGE_HEAL, max_hp)
+		health_changed.emit(hp)
+		bandaged.emit(hp - was)
+		Sfx.play("pickup", -6.0)
+
+
+# ---------------------------------------------------------------- 處決
+
+## 目前可以處決的敵人：就在面前、玩家在他背後、而且他還沒發現玩家。沒有就回傳 null。
+func execute_target() -> Enemy:
+	if not alive or not input_enabled or busy() or not is_on_floor():
+		return null
+	var look := -cam.global_basis.z
+	var look_flat := Vector3(look.x, 0.0, look.z).normalized()
+	var space := get_world_3d().direct_space_state
+	var best: Enemy = null
+	var best_d := EXEC_RANGE
+	for n in get_tree().get_nodes_in_group("enemies"):
+		var e := n as Enemy
+		if e == null or not e.can_be_executed():
+			continue
+		var to := e.global_position - global_position
+		if absf(to.y) > 1.0:
+			continue
+		to.y = 0.0
+		var dist := to.length()
+		if dist > best_d or dist < 0.2:
+			continue
+		var dir := to / dist
+		# 玩家要面向敵人，而且站在敵人背後
+		if look_flat.dot(dir) < 0.5 or not e.is_behind(global_position):
+			continue
+		var q := PhysicsRayQueryParameters3D.create(cam.global_position, e.global_position + Vector3(0, 1.2, 0), 1)
+		if not space.intersect_ray(q).is_empty():
+			continue
+		best = e
+		best_d = dist
+	return best
+
+
+## 按下處決鍵。成功開始處決回傳 true。
+func try_execute() -> bool:
+	var e := execute_target()
+	if e == null:
+		return false
+	executing = true
+	_exec_t = 0.0
+	_exec_done = false
+	_exec_target = e
+	velocity = Vector3.ZERO
+	recoil_target = Vector2.ZERO
+	recoil_current = Vector2.ZERO
+	e.hold()
+	weapons.begin_execution(EXEC_TIME)
+	Sfx.play("swing", -8.0, 0.8)
+	return true
+
+
+func _update_execution(delta: float) -> void:
+	_exec_t += delta
+	var e := _exec_target
+	var valid := e != null and is_instance_valid(e)
+	if valid and not _exec_done:
+		# 貼到敵人背後，視角對準後頸
+		var want := e.global_position + e.global_basis.z * 0.8
+		var k := 1.0 - exp(-14.0 * delta)
+		global_position = global_position.lerp(Vector3(want.x, global_position.y, want.z), k)
+		var to := e.global_position + Vector3(0, 1.42, 0) - cam.global_position
+		yaw = lerp_angle(yaw, atan2(-to.x, -to.z), k)
+		pitch = lerpf(pitch, atan2(to.y, Vector2(to.x, to.z).length()), k)
+	if _exec_t >= EXEC_KILL_AT and not _exec_done:
+		_exec_done = true
+		_land_dip = 0.06
+		_roll += 0.05
+		if valid:
+			e.execute_kill(-global_basis.z)
+			executed.emit(e)
+	if _exec_t >= EXEC_TIME:
+		executing = false
+		_exec_target = null
 
 
 ## 轉動視角（弧度）。往下拉時會先抵銷尚未回正的後座力——這就是「壓槍」。
 func add_look(dx: float, dy: float) -> void:
+	if executing:
+		return
 	_look_accum += Vector2(dx, dy)
 	yaw -= dx
 	if dy > 0.0 and recoil_target.x > 0.0:
@@ -157,6 +310,12 @@ func _process(delta: float) -> void:
 
 
 func _physics_process(delta: float) -> void:
+	_update_bandage(delta)
+	if executing:
+		_update_execution(delta)
+		velocity = Vector3.ZERO
+		return
+
 	var iv := Vector2.ZERO
 	var active := input_enabled and alive
 	if active:
@@ -172,6 +331,8 @@ func _physics_process(delta: float) -> void:
 		speed = WALK_SPEED
 	if weapons.scoped:
 		speed *= 0.55
+	if bandaging:
+		speed *= 0.5
 	speed *= speed_scale
 
 	var wish := Basis(Vector3.UP, yaw) * Vector3(iv.x, 0.0, iv.y)
@@ -197,19 +358,32 @@ func _physics_process(delta: float) -> void:
 	if on_floor and not _was_on_floor:
 		_land_dip = 0.12
 		Sfx.play("land", -8.0)
+		if not crouching:
+			_make_noise(LAND_NOISE)
 	_was_on_floor = on_floor
 
-	# 腳步聲
-	if on_floor and hv.length() > 3.4:
+	# 腳步聲：跑步才有聲音，附近的敵人聽得到；靜步（Shift）與蹲下移動是安靜的
+	if on_floor and hv.length() > STEP_SPEED:
 		_step_acc += hv.length() * delta
 		if _step_acc > 2.3:
 			_step_acc = 0.0
 			Sfx.play("step", -13.0, randf_range(0.9, 1.1))
+			_make_noise(STEP_NOISE)
 
 	# 掉出地圖的保險
 	if global_position.y < -20.0:
 		global_position = spawn_pos + Vector3(0, 1, 0)
 		velocity = Vector3.ZERO
+
+
+## 目前的移動方式會不會發出腳步聲（HUD 顯示用）
+func is_noisy() -> bool:
+	return is_on_floor() and Vector2(velocity.x, velocity.z).length() > STEP_SPEED
+
+
+func _make_noise(radius: float) -> void:
+	if alive:
+		get_tree().call_group("enemies", "hear_step", global_position, radius)
 
 
 func _set_crouch(want: bool) -> void:
@@ -228,7 +402,7 @@ func _set_crouch(want: bool) -> void:
 
 
 func take_damage(amount: float, from_pos: Vector3) -> void:
-	if not alive:
+	if not alive or executing:
 		return
 	var dmg := int(round(amount))
 	damage_taken += dmg
