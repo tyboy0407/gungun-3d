@@ -21,6 +21,11 @@ static func build(l: Level) -> void:
 	_dock(l)
 	_hills(l)
 	l.watchtower(Vector3(-26.5, 0, -26))
+	# 夜晚：大門內、曬穀場、農舍旁的路燈，筒倉邊的火桶
+	l.street_lamp(4.2, 20.6)
+	l.street_lamp(-9.2, -4.4)
+	l.street_lamp(10.8, 3.2)
+	l.fire_barrel(2.6, -18.4)
 
 	l.player_spawn = Vector3(0, 0.1, 27)
 	l.add_spawn("rifle", Vector3(1, 0.1, 2), [Vector3(0, 0.1, -8)])

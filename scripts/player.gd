@@ -60,6 +60,11 @@ var bandages := 0
 var bandaging := false
 ## 正在處決敵人（期間無敵、不能操作）
 var executing := false
+## 夜晚的戰鬥（由 Game 設定）。夜裡敵人看不遠，除非玩家被照亮。
+var night := false
+var level: Level
+
+var _reveal_t := 0.0
 
 var _bandage_t := 0.0
 var _exec_t := 0.0
@@ -136,6 +141,20 @@ func _unhandled_input(event: InputEvent) -> void:
 ## 正在包紮或處決：不能開槍、換彈、切槍
 func busy() -> bool:
 	return bandaging or executing
+
+
+## 開槍的火光會讓玩家暴露一小段時間
+func reveal(t: float) -> void:
+	_reveal_t = maxf(_reveal_t, t)
+
+
+## 敵人能不能在正常距離看到玩家。白天一定可以；夜裡要開著手電筒、剛開過槍，或站在燈光下。
+func lit() -> bool:
+	if not night:
+		return true
+	if weapons.torch_on() or _reveal_t > 0.0:
+		return true
+	return level != null and level.lit_at(global_position)
 
 
 # ---------------------------------------------------------------- 繃帶
@@ -310,6 +329,7 @@ func _process(delta: float) -> void:
 
 
 func _physics_process(delta: float) -> void:
+	_reveal_t = maxf(_reveal_t - delta, 0.0)
 	_update_bandage(delta)
 	if executing:
 		_update_execution(delta)

@@ -39,6 +39,7 @@ func _layout() -> void:
 		{"id": "pause", "pos": Vector2(w - 46, 46), "r": 30.0, "label": "II"},
 		{"id": "bandage", "pos": Vector2(w - 400, h - 180), "r": 40.0, "label": "繃帶"},
 		{"id": "exec", "pos": Vector2(w - 215, h - 340), "r": 48.0, "label": "處決"},
+		{"id": "light", "pos": Vector2(w - 68, h - 412), "r": 34.0, "label": "燈"},
 	]
 	var count := 5
 	if player != null and not player.weapons.data.is_empty():
@@ -101,6 +102,9 @@ func _usable(id: String) -> bool:
 		return player.execute_target() != null
 	if id == "bandage":
 		return player.bandages > 0
+	if id == "light":
+		# 目前拿的槍有裝手電筒才出現
+		return player.weapons.has_torch()
 	if id.length() == 2 and id.begins_with("w"):
 		# 還沒買的槍不顯示切換按鈕
 		return player.weapons.owned[int(id.substr(1))]
@@ -158,6 +162,8 @@ func _button_down(id: String) -> void:
 			player.use_bandage()
 		"exec":
 			player.try_execute()
+		"light":
+			player.weapons.toggle_light()
 		_:
 			if id.begins_with("w"):
 				player.weapons.switch_to(int(id.substr(1)))
@@ -232,6 +238,8 @@ func _draw() -> void:
 			on = player.touch_crouch
 		elif id == "aim":
 			on = ws.scoped
+		elif id == "light":
+			on = ws.light_on
 		var fill := Color(1, 1, 1, 0.3) if on else Color(0, 0, 0, 0.28)
 		if id == "fire":
 			fill = Color(1.0, 0.45, 0.2, 0.5) if on else Color(0.9, 0.3, 0.15, 0.28)

@@ -21,6 +21,7 @@ var _enemies: Label
 var _time: Label
 var _notice: Label
 var _bandage: Label
+var _torch: Label
 var _prompt: Label
 var _slots: Array[Label] = []
 var _feed: VBoxContainer
@@ -52,7 +53,8 @@ func _ready() -> void:
 	_time = _label(17, C_DIM, HORIZONTAL_ALIGNMENT_CENTER)
 	_notice = _label(20, C_ACCENT, HORIZONTAL_ALIGNMENT_CENTER)
 	_bandage = _label(19, C_MAIN)
-	_prompt = _label(24, C_ACCENT, HORIZONTAL_ALIGNMENT_CENTER)
+	_torch = _label(17, C_DIM, HORIZONTAL_ALIGNMENT_RIGHT)
+	_prompt =_label(24, C_ACCENT, HORIZONTAL_ALIGNMENT_CENTER)
 	for i in player.weapons.data.size():
 		_slots.append(_label(19, C_DIM, HORIZONTAL_ALIGNMENT_RIGHT))
 	_feed = VBoxContainer.new()
@@ -118,6 +120,9 @@ func _layout() -> void:
 	_bandage.visible = not touch_mode
 	_bandage.position = _hp.position + Vector2(132, 22)
 	_bandage.size = Vector2(220, 30)
+	# 手電筒狀態：放在武器名稱上方（觸控時由「燈」按鈕顯示）
+	_torch.position = _wname.position + Vector2(0, -26)
+	_torch.size = Vector2(360, 24)
 	for i in _slots.size():
 		_slots[i].visible = not touch_mode
 		_slots[i].position = Vector2(w - 210, h * 0.5 - 86 + i * 32)
@@ -144,6 +149,9 @@ func _process(delta: float) -> void:
 	_wname.text = d.display_name
 	_bandage.text = "繃帶 ×%d　[Q]" % player.bandages
 	_bandage.add_theme_color_override("font_color", C_MAIN if player.bandages > 0 else C_DIM)
+	_torch.visible = not touch_mode and ws.has_torch()
+	_torch.text = "手電筒　%s　[F]" % ("開" if ws.light_on else "關")
+	_torch.add_theme_color_override("font_color", C_ACCENT if ws.light_on else C_DIM)
 	# 武器列只列出已擁有的武器；子彈打光的槍變暗
 	var row := 0
 	for i in _slots.size():
@@ -167,6 +175,9 @@ func _process(delta: float) -> void:
 	if player.max_hp < 100:
 		_time.text += "　·　飢餓：生命上限 %d" % player.max_hp
 		_time.add_theme_color_override("font_color", C_ACCENT)
+	if player.night:
+		# 夜裡提示玩家現在是藏在暗處還是已經被照亮
+		_time.text += "　·　夜晚：%s" % ("暴露在光裡" if player.lit() else "藏在暗處")
 
 	_hit_t = maxf(_hit_t - delta, 0.0)
 	_flash = maxf(_flash - delta * 1.8, 0.0)
@@ -457,17 +468,31 @@ func show_start() -> void:
 	if touch_mode:
 		lines += "左側搖桿：移動（輕推＝靜步，推到底＝跑步）　　右側滑動：瞄準\n"
 		lines += "射擊鍵可按住拖曳壓槍　　下方按鈕：切換武器　　狙擊槍請按「開鏡」再射擊\n"
-		lines += "「繃帶」包紮回復生命　　摸到敵人背後會出現「處決」按鈕\n"
+		lines += "「繃帶」包紮回復生命　　摸到敵人背後會出現「處決」按鈕　　「燈」開關手電筒\n"
 	else:
 		lines += "WASD 移動　　滑鼠 瞄準　　左鍵 射擊　　右鍵 狙擊鏡　　R 換彈\n"
 		lines += "1–5／滾輪 切換武器（5 小刀）　　空白鍵 跳躍　　Ctrl 蹲下　　Shift 靜步\n"
-		lines += "Q 繃帶（包紮 2.5 秒，生命 +%d）　　E 從背後處決　　Esc 暫停\n" % Player.BANDAGE_HEAL
+		lines += "Q 繃帶（包紮 2.5 秒，生命 +%d）　　E 從背後處決　　F 手電筒　　Esc 暫停\n" % Player.BANDAGE_HEAL
 	lines += "\n跑步聲和槍聲會引來敵人；靜步或蹲著走才不會被聽見。\n"
 	lines += "趁敵人還沒發現，摸到他背後就能處決。子彈打光只剩小刀。"
+	if player.night:
+		lines += "\n\n【夜戰】黑暗中敵人看不遠，但開手電筒、開槍或站在燈下都會暴露你的位置。\n"
+		lines += "有些守軍打著手電筒巡邏：被光束掃到就等於被看見。"
+		if not _any_torch():
+			lines += "\n你的槍沒有裝手電筒（軍械庫可以加裝）。"
+	if int(cfg.get("hp", 100)) < int(cfg.get("max_hp", 100)):
+		lines += "\n\n你帶著傷上場：生命 %d / %d。" % [player.hp, player.max_hp]
 	_menu_body.text = lines
 	_clear_buttons()
 	_button("開始戰鬥", game.start_game)
 	_menu.visible = true
+
+
+func _any_torch() -> bool:
+	for has in player.weapons.lights:
+		if has:
+			return true
+	return false
 
 
 func show_pause() -> void:

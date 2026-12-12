@@ -20,6 +20,18 @@ const HEAL_AMOUNT := 30.0
 const HEAL_BELOW := 0.45
 ## 找掩體時搜尋的距離（公尺），每一圈取 10 個方向
 const COVER_RINGS: Array[float] = [2.5, 5.0, 8.0, 11.5]
+## 夜晚：巡邏的守軍帶手電筒的機率、一場戰鬥最多幾支
+const TORCH_CHANCE := 0.45
+const MAX_TORCHES := 5
+## 敵人手電筒照得到的距離（公尺）與光束半角（度）
+const TORCH_RANGE := 20.0
+const TORCH_ANGLE := 24.0
+## 夜裡看不到沒被照亮的玩家時，視距剩下的比例（巡邏中／交戰中）
+const NIGHT_SIGHT := 0.4
+const NIGHT_SIGHT_COMBAT := 0.6
+## 玩家手電筒的光束照到還沒發現他的敵人：多遠以內、偏離光束中心幾度以內會被注意到
+const BEAM_RANGE := 24.0
+const BEAM_ANGLE := 14.0
 
 ## 各兵種的數值。想調難度改這裡：dmg 傷害、sigma 瞄準誤差（度，越大越不準）、react 反應時間。
 const KINDS := {
@@ -64,6 +76,9 @@ var bandages := 0
 ## 死因："shot" 槍殺、"knife" 小刀、"execute" 處決
 var death_cause := "shot"
 var mode: Mode = Mode.OPEN
+## 夜晚的戰鬥、這名敵人有沒有帶手電筒（由 Game 在生成時設定）
+var night := false
+var torch := false
 
 var _cfg: Dictionary = {}
 var _nav: NavigationAgent3D
@@ -123,6 +138,12 @@ var _bandage_mesh: MeshInstance3D
 ## 被玩家從背後壓制（處決中）
 var _held := false
 var _held_t := 0.0
+## 手電筒
+var _torch_light: SpotLight3D
+var _torch_lens: MeshInstance3D
+## 夜裡這一刻玩家是不是被照亮、玩家的手電筒有沒有照到自己
+var _player_lit := true
+var _in_beam := false
 
 
 func setup(p_kind: String, p_stationary: bool, points: Array[Vector3]) -> void:
@@ -239,6 +260,21 @@ func _build_model() -> void:
 	_gun.position = Vector3(0.1, -0.2, -0.28)
 	_upper.add_child(_gun)
 	_muzzle = _gun.get_node("Muzzle")
+
+	if torch:
+		# 槍上的手電筒：光束跟著槍口走
+		_torch_lens = GunBuilder.add_torch(_gun, gun_id, false)
+		GunBuilder.set_torch_lens(_torch_lens, true)
+		var head: Node3D = _gun.get_node("Torch")
+		_torch_light = SpotLight3D.new()
+		_torch_light.light_color = Color(1.0, 0.95, 0.8)
+		_torch_light.light_energy = 2.4
+		_torch_light.spot_range = TORCH_RANGE
+		_torch_light.spot_angle = TORCH_ANGLE
+		_torch_light.spot_angle_attenuation = 0.7
+		_torch_light.spot_attenuation = 0.8
+		_torch_light.position = head.position + Vector3(0, 0, -0.06)
+		_gun.add_child(_torch_light)
 
 	# 包紮時纏在左手臂上的繃帶
 	_bandage_mesh = _part(arm_l, Vector3(0.13, 0.13, 0.2), Vector3(0, 0, -0.3), Color(0.9, 0.88, 0.8))
@@ -458,15 +494,28 @@ func _physics_process(delta: float) -> void:
 func _perceive() -> void:
 	_sees = false
 	_exposed = false
+	_in_beam = false
+	_player_lit = true
 	if not player.alive:
 		return
 	var eye := global_position + Vector3(0, 1.6 - CROUCH_DROP * _crouch_k, 0)
 	var target := player.global_position + Vector3(0, 0.8 if player.crouching else 1.3, 0)
 	var to := target - eye
 	_dist = to.length()
-	if _dist > _sight:
-		return
 	var space := get_world_3d().direct_space_state
+	var sight := _sight
+	if night:
+		# 夜裡看不遠，除非玩家被照亮（他自己的手電筒、槍口火光、路燈，或是我的手電筒照到他）
+		_player_lit = player.lit() or _torch_hits(to)
+		if not _player_lit:
+			sight *= NIGHT_SIGHT_COMBAT if state == St.COMBAT else NIGHT_SIGHT
+		# 玩家的手電筒照在身上：就算背對著也會注意到光
+		if state != St.COMBAT and _dist < BEAM_RANGE and player.weapons.torch_on():
+			var beam := -player.cam.global_basis.z
+			if beam.angle_to(-to.normalized()) < deg_to_rad(BEAM_ANGLE):
+				_in_beam = not _blocked(space, eye, player.cam.global_position)
+	if _dist > sight:
+		return
 	if state == St.COMBAT:
 		# 躲在掩體後面時，玩家是否已經繞到看得見自己身體的位置
 		_exposed = not _blocked(space, global_position + Vector3(0, 0.7, 0), player.cam.global_position)
@@ -481,6 +530,13 @@ func _perceive() -> void:
 			return
 	if not _blocked(space, eye, target):
 		_sees = true
+
+
+## 我的手電筒有沒有照到玩家（to 是從眼睛到玩家的向量）
+func _torch_hits(to: Vector3) -> bool:
+	if _torch_light == null or _dist > TORCH_RANGE:
+		return false
+	return (-global_basis.z).angle_to(to.normalized()) < deg_to_rad(TORCH_ANGLE + 4.0)
 
 
 func _blocked(space: PhysicsDirectSpaceState3D, from: Vector3, to: Vector3) -> bool:
@@ -499,6 +555,12 @@ func _patrol(delta: float) -> void:
 			rate *= 0.6
 		elif player.speed_ratio() > 0.8:
 			rate *= 1.4
+		if night:
+			# 黑暗中的人影不容易認出來；打著手電筒的人則一眼就看到
+			if player.weapons.torch_on():
+				rate *= 1.6
+			elif not _player_lit:
+				rate *= 0.6
 		_awareness += delta * rate
 		_face(player.global_position - global_position, delta, 4.0)
 		_stop(delta)
@@ -506,7 +568,15 @@ func _patrol(delta: float) -> void:
 			_last_known = player.global_position
 			_enter_combat()
 		return
-	_awareness = maxf(_awareness - delta * 0.5, 0.0)
+	if _in_beam:
+		# 被玩家的手電筒照到：過一會兒就會轉身去看光是從哪裡來的
+		_awareness += delta * 0.9
+		if _awareness >= 1.0:
+			_awareness = 0.4
+			alert_to(player.global_position)
+			return
+	else:
+		_awareness = maxf(_awareness - delta * 0.5, 0.0)
 	if stationary or patrol_points.size() < 2:
 		_stop(delta)
 		return
@@ -683,6 +753,13 @@ func _combat_to_cover(delta: float) -> void:
 	if _sees:
 		_face(player.global_position - global_position, delta, 7.0)
 		_try_shoot()
+		# 繞路繞到玩家面前了：放棄這個掩體，改成邊打邊退，不從玩家身邊跑過去
+		var to_player := _flat(player.global_position - global_position)
+		if _dist < 4.5 and _flat(velocity).dot(to_player.normalized()) > 0.5:
+			mode = Mode.OPEN
+			_cover_ok = false
+			_cover_cd = 1.5
+			return
 	if arrived or _flat(_cover_pos - global_position).length() < 0.6:
 		if _want_heal:
 			_start_heal()
@@ -781,6 +858,16 @@ func _combat_heal(delta: float) -> void:
 
 ## 在周圍找一個掩體：蹲下後玩家打不到，而且能探頭（站起來或往旁邊跨一步）還擊。
 ## purpose："fight" 找適合交戰距離的、"advance" 找更靠近玩家的、"heal" 找最隱蔽的。
+## 點 c 到線段 a–b 的水平距離
+func _seg_dist(a: Vector3, b: Vector3, c: Vector3) -> float:
+	var ab := _flat(b - a)
+	var ac := _flat(c - a)
+	var len2 := ab.length_squared()
+	if len2 < 0.0001:
+		return ac.length()
+	return (ac - ab * clampf(ac.dot(ab) / len2, 0.0, 1.0)).length()
+
+
 func _find_cover(purpose: String) -> bool:
 	var nav_map := _nav.get_navigation_map()
 	if NavigationServer3D.map_get_iteration_id(nav_map) == 0:
@@ -803,6 +890,9 @@ func _find_cover(purpose: String) -> bool:
 				continue
 			var d := _flat(p - threat).length()
 			if d < 4.5:
+				continue
+			# 跑過去的路線不能從玩家身邊擦過（例如掩體在玩家背後）
+			if _seg_dist(origin, p, threat) < minf(4.0, here_d * 0.8):
 				continue
 			# 蹲下後，腿和胸口都要被擋住
 			if not _blocked(space, p + Vector3(0, 0.45, 0), threat_eye) \
@@ -1045,7 +1135,8 @@ func _animate(delta: float) -> void:
 		var to := player.global_position + Vector3(0, 1.1, 0) - (global_position + Vector3(0, 1.36 - CROUCH_DROP * ck, 0))
 		pitch = clampf(atan2(to.y, Vector2(to.x, to.z).length()), -0.7, 0.7)
 	elif state == St.PATROL:
-		pitch = -0.35
+		# 打著手電筒巡邏的人把槍端平，光才照得遠
+		pitch = -0.07 if _torch_light != null else -0.35
 	_upper.rotation.x = lerpf(_upper.rotation.x, pitch, 1.0 - exp(-8.0 * delta))
 	_model.rotation.x = lerpf(_model.rotation.x, lean, 1.0 - exp(-12.0 * delta))
 	if _flinch > 0.0:
@@ -1068,6 +1159,9 @@ func _die(headshot: bool, dir: Vector3) -> void:
 	_held = false
 	_cover_ok = false
 	_bandage_mesh.visible = false
+	if _torch_light != null:
+		_torch_light.visible = false
+		GunBuilder.set_torch_lens(_torch_lens, false)
 	died.emit(self, headshot)
 	Sfx.play_at("flesh", global_position + Vector3(0, 1, 0), -2.0, 0.7)
 

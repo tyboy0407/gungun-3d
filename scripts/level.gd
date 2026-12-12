@@ -1,8 +1,11 @@
 @tool
 class_name Level
 extends Node3D
-## 關卡產生器：三張原創地圖全部以程式產生幾何體。
-##   desert 沙漠據點（這個檔案）、town 廢墟城鎮（level_town.gd）、farm 農莊糧倉（level_farm.gd）
+## 關卡產生器：八張原創地圖全部以程式產生幾何體。
+##   desert 沙漠據點（這個檔案）、town 廢墟城鎮（level_town.gd）、farm 農莊糧倉（level_farm.gd）、
+##   port 貨櫃港口（level_port.gd）、forest 枯林營地（level_forest.gd）、quarry 採石礦場（level_quarry.gd）、
+##   factory 廢棄工廠（level_factory.gd）、base 軍事基地（level_base.gd）
+## 每張地圖都能配任何天候（SKIES），包含夜晚：夜晚時 night_light() 登記的燈才會亮。
 ## 這是 @tool 腳本，在 Godot 編輯器開啟 main.tscn 時會依 preview_map 顯示地圖。
 ##
 ## 座標：X 往東為正、Z 往南為正、Y 往上。可活動範圍約 X、Z ∈ [-30, 30]。
@@ -14,7 +17,8 @@ extends Node3D
 ##   中區 (z -10~18)  ：西側倉庫、中央廣場、東側高台
 ##   北區 (z -30~-10) ：貨櫃場、瞭望塔、警衛室
 
-@export_enum("desert", "town", "farm") var preview_map := "desert"
+@export_enum("desert", "town", "farm", "port", "forest", "quarry", "factory", "base") var preview_map := "desert"
+@export_enum("day", "dusk", "dust", "overcast", "night", "night_fog") var preview_sky := "day"
 
 var map_id := "desert"
 var sky_id := "day"
@@ -22,6 +26,8 @@ var player_spawn := Vector3(0, 0.1, 26)
 var player_yaw := 0.0
 ## 敵人出生點：{kind, pos, path, still, yaw}
 var spawns: Array[Dictionary] = []
+## 場景裡亮著的燈：{pos, radius}。夜晚時玩家站在燈光下會比較容易被看到。
+var lights: Array[Dictionary] = []
 var nav_region: NavigationRegion3D
 var rng := RandomNumberGenerator.new()
 var _geo: Node3D
@@ -30,7 +36,7 @@ var _decor: Node3D
 
 func _ready() -> void:
 	if Engine.is_editor_hint():
-		build(preview_map, "day")
+		build(preview_map, preview_sky)
 
 
 func build(p_map := "desert", p_sky := "day") -> void:
@@ -42,6 +48,7 @@ func build(p_map := "desert", p_sky := "day") -> void:
 		old.queue_free()
 	rng.seed = 20260
 	spawns.clear()
+	lights.clear()
 	player_spawn = Vector3(0, 0.1, 26)
 	player_yaw = 0.0
 	var holder := Node3D.new()
@@ -61,6 +68,16 @@ func build(p_map := "desert", p_sky := "day") -> void:
 			LevelTown.build(self)
 		"farm":
 			LevelFarm.build(self)
+		"port":
+			LevelPort.build(self)
+		"forest":
+			LevelForest.build(self)
+		"quarry":
+			LevelQuarry.build(self)
+		"factory":
+			LevelFactory.build(self)
+		"base":
+			LevelBase.build(self)
 		_:
 			_build_desert()
 	if not Engine.is_editor_hint():
@@ -77,6 +94,11 @@ func _build_desert() -> void:
 	_zone_platform()
 	_zone_north_yard()
 	skyline(["plaster_a", "plaster_b", "plaster_c"])
+	# 夜晚：廣場與貨櫃場各有一盞路燈，倉庫門口有個火桶
+	street_lamp(-9.0, 9.5)
+	street_lamp(5.0, -12.5)
+	street_lamp(20.0, -18.0)
+	fire_barrel(-12.5, 10.5)
 
 	player_spawn = Vector3(0, 0.1, 26)
 	add_spawn("rifle", Vector3(-2, 0.1, 0), [Vector3(7, 0.1, 8)])
@@ -98,14 +120,60 @@ func add_spawn(kind: String, pos: Vector3, path: Array = [], still := false, yaw
 	spawns.append({"kind": kind, "pos": pos, "path": path, "still": still, "yaw": yaw_deg})
 
 
-## 室內用的點光源
+func is_night() -> bool:
+	return sky_id.begins_with("night")
+
+
+## 室內用的點光源（白天晚上都亮著）
 func lamp(pos: Vector3, energy := 1.4, radius := 11.0, color := Color(1.0, 0.86, 0.62)) -> void:
+	var l := OmniLight3D.new()
+	l.position = pos
+	l.light_color = color
+	l.light_energy = energy * (1.5 if is_night() else 1.0)
+	l.omni_range = radius
+	_decor.add_child(l)
+	lights.append({"pos": pos, "radius": radius})
+
+
+## 只有夜晚才亮的燈（路燈、探照燈、火堆）
+func night_light(pos: Vector3, energy := 2.2, radius := 13.0, color := Color(1.0, 0.82, 0.55)) -> void:
+	if not is_night():
+		return
 	var l := OmniLight3D.new()
 	l.position = pos
 	l.light_color = color
 	l.light_energy = energy
 	l.omni_range = radius
+	l.omni_attenuation = 1.3
 	_decor.add_child(l)
+	lights.append({"pos": pos, "radius": radius})
+
+
+## 這個位置是不是在燈光底下（夜晚時敵人比較容易看到站在亮處的人）
+func lit_at(pos: Vector3) -> bool:
+	for l in lights:
+		var lp: Vector3 = l["pos"]
+		if lp.distance_to(pos + Vector3(0, 1.0, 0)) < float(l["radius"]) * 0.55:
+			return true
+	return false
+
+
+## 路燈：一根燈桿，夜晚會亮
+func street_lamp(x: float, z: float, h := 4.6, y := 0.0) -> void:
+	var metal := Tex.mat("metal_dark")
+	box(Vector3(x, y + h * 0.5, z), Vector3(0.16, h, 0.16), metal, "metal")
+	decor(Vector3(x, y + h + 0.05, z), Vector3(0.7, 0.1, 0.34), metal, Vector3.ZERO, null, false)
+	decor(Vector3(x, y + h - 0.03, z), Vector3(0.5, 0.06, 0.24), Tex.mat("glow" if is_night() else "window"),
+		Vector3.ZERO, null, false)
+	night_light(Vector3(x, y + h - 0.5, z))
+
+
+## 燒著火的油桶：夜晚的光源，也是掩體
+func fire_barrel(x: float, z: float, y := 0.0) -> void:
+	barrel(x, z, "rust_plain", y)
+	if is_night():
+		decor(Vector3(x, y + 0.98, z), Vector3(0.42, 0.14, 0.42), Tex.mat("fire"), Vector3(0, 45, 0), null, false)
+	night_light(Vector3(x, y + 1.5, z), 1.9, 10.0, Color(1.0, 0.55, 0.22))
 
 
 # ================================================================ 基本積木
@@ -271,10 +339,96 @@ func stall(x: float, z: float, cloth: String, along_x := true) -> void:
 	decor(Vector3(x, 2.42, z), top, Tex.mat(cloth), tilt)
 
 
+## 整片地面
+func ground(mat_name: String, surf := "sand") -> void:
+	box(Vector3(0, -0.5, 0), Vector3(96, 1, 96), Tex.mat(mat_name), surf)
+
+
+## 地面上的一塊鋪面（道路、水泥地……），頂面比地面高 2 公分
+func patch(x0: float, x1: float, z0: float, z1: float, mat_name: String, surf := "stone") -> void:
+	box(Vector3((x0 + x1) * 0.5, -0.03, (z0 + z1) * 0.5), Vector3(x1 - x0, 0.1, z1 - z0), Tex.mat(mat_name), surf)
+
+
+## 外圍一圈高低不一的牆（岩壁、土堤、圍牆），內側牆面在 ±30
+func border(mat_name: String, h_min: float, h_max: float, surf := "stone", seg := 10.0) -> void:
+	var m := Tex.mat(mat_name)
+	for side in 4:
+		var a := -32.0
+		while a < 32.0:
+			var h := rng.randf_range(h_min, h_max)
+			var t := rng.randf_range(2.0, 3.4)
+			var mid := a + seg * 0.5
+			var off := 30.0 + t * 0.5
+			match side:
+				0:
+					box(Vector3(mid, h * 0.5, -off), Vector3(seg, h, t), m, surf)
+				1:
+					box(Vector3(mid, h * 0.5, off), Vector3(seg, h, t), m, surf)
+				2:
+					box(Vector3(-off, h * 0.5, mid), Vector3(t, h, seg), m, surf)
+				_:
+					box(Vector3(off, h * 0.5, mid), Vector3(t, h, seg), m, surf)
+			a += seg
+
+
+## 高 1.6 公尺的平台（頂面在 base_y + 1.62），敵人和玩家要走斜坡上去
+func platform(x0: float, x1: float, z0: float, z1: float, side_mat: String, top_mat := "concrete",
+		base_y := 0.0, surf := "stone") -> void:
+	var c := Vector3((x0 + x1) * 0.5, base_y + 0.8, (z0 + z1) * 0.5)
+	box(c, Vector3(x1 - x0, 1.6, z1 - z0), Tex.mat(side_mat), surf)
+	box(c + Vector3(0, 0.77, 0), Vector3(x1 - x0, 0.1, z1 - z0), Tex.mat(top_mat), surf)
+
+
+## 通往平台的斜坡：長 6 公尺、升高 1.6 公尺。(x, z) 是斜坡中心，up 是上坡方向（"n" 北 -Z、"s" 南 +Z、"e" 東 +X、"w" 西 -X）。
+## 斜坡高的那一端要貼著平台邊緣：例如平台南緣在 z = 8，往北上坡的斜坡中心就放在 z = 11。
+func ramp(x: float, z: float, up: String, mat_name := "concrete", base_y := 0.0, width := 4.0) -> void:
+	var m := Tex.mat(mat_name)
+	var c := Vector3(x, base_y + 0.645, z)
+	match up:
+		"n":
+			box(c, Vector3(width, 0.3, 6.21), m, "stone", Vector3(14.93, 0, 0))
+		"s":
+			box(c, Vector3(width, 0.3, 6.21), m, "stone", Vector3(-14.93, 0, 0))
+		"e":
+			box(c, Vector3(6.21, 0.3, width), m, "stone", Vector3(0, 0, 14.93))
+		_:
+			box(c, Vector3(6.21, 0.3, width), m, "stone", Vector3(0, 0, -14.93))
+
+
+## 岩石（掩體）：一塊轉了角度的方塊
+func rock(x: float, z: float, size: Vector3, rot_y := 0.0, y := 0.0) -> void:
+	box(Vector3(x, y + size.y * 0.5, z), size, Tex.mat("rock"), "stone", Vector3(0, rot_y, 0))
+
+
+## 牆外的遠山或岩丘（純裝飾）
+func far_hills(mat_name: String, count := 18, d_min := 62.0, d_max := 76.0, h_min := 11.0, h_max := 19.0) -> void:
+	var m := Tex.mat(mat_name)
+	for i in count:
+		var ang := float(i) / float(count) * TAU + rng.randf_range(-0.1, 0.1)
+		var dist := rng.randf_range(d_min, d_max)
+		var h := rng.randf_range(h_min, h_max)
+		var w := rng.randf_range(16.0, 26.0)
+		decor(Vector3(cos(ang) * dist, h * 0.5 - 1.5, sin(ang) * dist), Vector3(w, h, w * 0.7), m,
+			Vector3(rng.randf_range(-7.0, 7.0), rng.randf_range(0.0, 180.0), rng.randf_range(-7.0, 7.0)),
+			null, false)
+
+
 # ================================================================ 環境光影
 
-## 天候設定：晴朗 day、黃昏 dusk、沙塵 dust、陰天 overcast
+## 天候設定：晴朗 day、黃昏 dusk、沙塵 dust、陰天 overcast、夜晚 night、霧夜 night_fog
 const SKIES := {
+	"night": {
+		"sun_rot": Vector3(-48, 36, 0), "sun_color": Color(0.56, 0.66, 1.0), "sun_energy": 0.2,
+		"top": Color(0.012, 0.018, 0.045), "horizon": Color(0.05, 0.07, 0.13),
+		"ambient": Color(0.34, 0.42, 0.62), "ambient_energy": 0.3,
+		"fog": Color(0.02, 0.03, 0.055), "fog_density": 0.012, "fog_sky": 0.0, "saturation": 0.8,
+	},
+	"night_fog": {
+		"sun_rot": Vector3(-58, -24, 0), "sun_color": Color(0.6, 0.68, 0.9), "sun_energy": 0.14,
+		"top": Color(0.03, 0.035, 0.05), "horizon": Color(0.07, 0.08, 0.1),
+		"ambient": Color(0.4, 0.45, 0.56), "ambient_energy": 0.3,
+		"fog": Color(0.045, 0.052, 0.068), "fog_density": 0.03, "fog_sky": 0.5, "saturation": 0.7,
+	},
 	"day": {
 		"sun_rot": Vector3(-50, -34, 0), "sun_color": Color(1.0, 0.95, 0.84), "sun_energy": 0.95,
 		"top": Color(0.2, 0.38, 0.68), "horizon": Color(0.6, 0.69, 0.78),

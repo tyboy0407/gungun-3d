@@ -23,6 +23,9 @@ var knife_index := -1
 var state: St = St.SWITCH_IN
 var scoped := false
 var active := true
+## 手電筒：lights[i] 代表第 i 把槍有沒有裝；light_on 是玩家想不想開燈
+var lights: Array[bool] = []
+var light_on := false
 var shots_total := 0
 var hits_total := 0
 
@@ -30,6 +33,9 @@ var _models: Array[Node3D] = []
 var _vm: Node3D
 var _flash: MeshInstance3D
 var _light: OmniLight3D
+var _torch: SpotLight3D
+var _lenses: Array[MeshInstance3D] = []
+var _torch_was := false
 var _timer := 0.0
 var _reload_total := 1.0
 var _reload_stage := 0
@@ -86,6 +92,10 @@ func _ready() -> void:
 		m.visible = false
 		_vm.add_child(m)
 		_models.append(m)
+		# 手電筒是每把槍各自加裝的（軍械庫購買）
+		var lit := has and not d.melee and Campaign.has_light(d.id)
+		lights.append(lit)
+		_lenses.append(GunBuilder.add_torch(m, d.id, true) if lit else null)
 
 	_flash = MeshInstance3D.new()
 	var q := QuadMesh.new()
@@ -102,6 +112,20 @@ func _ready() -> void:
 	_light.light_energy = 0.0
 	_light.position = Vector3(0.1, -0.05, -0.6)
 	add_child(_light)
+
+	# 手電筒的光束：跟著視角走，從槍的位置（右下方）照出去，所以看得到影子
+	_torch = SpotLight3D.new()
+	_torch.light_color = Color(1.0, 0.96, 0.84)
+	_torch.light_energy = 3.2
+	_torch.spot_range = 34.0
+	_torch.spot_angle = 25.0
+	_torch.spot_angle_attenuation = 0.7
+	_torch.spot_attenuation = 0.8
+	# 手機上不算手電筒的影子，省一點效能
+	_torch.shadow_enabled = not (OS.has_feature("mobile") or OS.has_feature("web_android") or OS.has_feature("web_ios"))
+	_torch.position = Vector3(0.14, -0.13, -0.25)
+	_torch.visible = false
+	add_child(_torch)
 
 	# 處決時壓制敵人的左手、包紮時的雙手（平常隱藏）
 	_grab = GunBuilder.build("grab", true)
@@ -131,6 +155,33 @@ func _first_usable(skip := -1) -> int:
 		if i != skip and has_ammo(i):
 			return i
 	return knife_index if knife_index >= 0 else 0
+
+
+## 目前拿的槍有沒有裝手電筒
+func has_torch() -> bool:
+	return lights[current]
+
+
+## 手電筒現在是不是亮著（包紮、處決時會暫時熄掉）
+func torch_on() -> bool:
+	return light_on and lights[current] and active and player.alive \
+		and _exec_t < 0.0 and not player.bandaging
+
+
+func toggle_light() -> void:
+	if not lights[current]:
+		return
+	light_on = not light_on
+	Sfx.play("click", -9.0, 1.5 if light_on else 1.2)
+
+
+func _update_torch() -> void:
+	var on := torch_on()
+	_torch.visible = on
+	if on != _torch_was or on:
+		for i in _lenses.size():
+			GunBuilder.set_torch_lens(_lenses[i], on and i == current)
+	_torch_was = on
 
 
 func set_active(on: bool) -> void:
@@ -183,7 +234,9 @@ func _unhandled_input(event: InputEvent) -> void:
 		if event.is_action_pressed("weapon_%d" % (i + 1)):
 			switch_to(i)
 			return
-	if event.is_action_pressed("weapon_next"):
+	if event.is_action_pressed("flashlight"):
+		toggle_light()
+	elif event.is_action_pressed("weapon_next"):
 		_cycle(1)
 	elif event.is_action_pressed("weapon_prev"):
 		_cycle(-1)
@@ -302,6 +355,7 @@ func _process(delta: float) -> void:
 	_update_state(delta, d)
 	_update_scope(delta, d)
 	_update_viewmodel(delta, d)
+	_update_torch()
 
 
 func _handle_input(d: WeaponData) -> void:
@@ -451,6 +505,8 @@ func _fire(d: WeaponData) -> void:
 		_set_scope(false)
 		_want_rescope = mags[current] > 0
 	fired.emit()
+	# 槍口的火光在夜裡會暴露位置
+	player.reveal(1.2)
 	get_tree().call_group("enemies", "hear_noise", player.global_position, d.noise_radius)
 
 

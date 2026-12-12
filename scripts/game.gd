@@ -66,7 +66,10 @@ func _ready() -> void:
 	player.yaw = level.player_yaw
 	# 飢餓的影響：生命上限與移動速度
 	player.max_hp = int(cfg["max_hp"])
-	player.hp = player.max_hp
+	# 生命值會跨戰鬥繼承：上一場受的傷不會自己好
+	player.hp = clampi(int(cfg.get("hp", player.max_hp)), 1, player.max_hp)
+	player.night = level.is_night()
+	player.level = level
 	player.speed_scale = float(cfg["speed"])
 	player.bandages = int(cfg.get("bandages", 0))
 	player.died.connect(_on_player_died)
@@ -90,6 +93,8 @@ func _ready() -> void:
 ## 依這場戰鬥的守軍人數，從地圖登記的出生點由前往後部署敵人
 func _spawn_enemies() -> void:
 	var want := int(cfg["count"])
+	var night := level.is_night()
+	var torches := 0
 	for s in level.spawns:
 		if enemies_total >= want:
 			break
@@ -111,6 +116,11 @@ func _spawn_enemies() -> void:
 		# 有些敵人身上帶著繃帶，生命過低時會躲起來包紮
 		if randf() < float(cfg.get("bandage_chance", 0.4)):
 			e.bandages = 1
+		# 夜晚：一部分巡邏的守軍會打著手電筒（定點的狙擊手不會，以免暴露位置）
+		e.night = night
+		if night and not bool(s["still"]) and torches < Enemy.MAX_TORCHES and randf() < Enemy.TORCH_CHANCE:
+			e.torch = true
+			torches += 1
 		e.player = player
 		world.add_child(e)
 		e.global_position = pos

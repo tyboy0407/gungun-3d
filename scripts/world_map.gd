@@ -7,6 +7,8 @@ const PANEL_W := 410.0
 const COL_OWN := Color(0.3, 0.62, 0.5)
 const COL_HOSTILE := Color(0.86, 0.36, 0.24)
 const COL_LOCKED := Color(0.5, 0.47, 0.42)
+const COL_DAY := Color(1.0, 0.86, 0.5)
+const COL_NIGHT := Color(0.62, 0.72, 1.0)
 
 ## 程式啟動後第一次進入世界地圖時顯示標題畫面；從戰鬥回來則直接顯示地圖
 static var _booted := false
@@ -19,6 +21,8 @@ var _gold: Label
 var _sat: Label
 var _sat_bar: ProgressBar
 var _land: Label
+var _clock: Label
+var _hp: Label
 var _info: VBoxContainer
 var _bottom: HBoxContainer
 var _modal: Control
@@ -72,7 +76,7 @@ func _build() -> void:
 	top.offset_right = -24
 	top.offset_top = 14
 	top.offset_bottom = 70
-	top.add_theme_constant_override("separation", 22)
+	top.add_theme_constant_override("separation", 18)
 	add_child(top)
 	top.add_child(UiKit.label(Campaign.GAME_TITLE, 34, UiKit.C_ACCENT))
 	var era := UiKit.label(Campaign.ERA, 17, UiKit.C_DIM)
@@ -81,14 +85,18 @@ func _build() -> void:
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	top.add_child(spacer)
+	_clock = UiKit.label("", 22)
+	top.add_child(_clock)
 	_land = UiKit.label("", 22)
 	top.add_child(_land)
+	_hp = UiKit.label("", 22)
+	top.add_child(_hp)
 	_gold = UiKit.label("", 22, UiKit.C_ACCENT)
 	top.add_child(_gold)
 	_sat = UiKit.label("", 22)
 	top.add_child(_sat)
 	_sat_bar = ProgressBar.new()
-	_sat_bar.custom_minimum_size = Vector2(150, 18)
+	_sat_bar.custom_minimum_size = Vector2(110, 18)
 	_sat_bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	_sat_bar.max_value = 100
 	_sat_bar.show_percentage = false
@@ -184,6 +192,10 @@ func _pick_default() -> void:
 func _refresh() -> void:
 	var hunger := Campaign.hunger_info(Campaign.satiety)
 	_land.text = "領土 %d / %d" % [Campaign.conquered.size(), Campaign.NATIONS.size()]
+	_clock.text = Campaign.time_name()
+	_clock.add_theme_color_override("font_color", COL_NIGHT if Campaign.is_night() else COL_DAY)
+	_hp.text = "生命 %d" % Campaign.hp
+	_hp.add_theme_color_override("font_color", _hp_color())
 	_gold.text = "金幣 %d　繃帶 %d" % [Campaign.gold, Campaign.bandages]
 	_sat.text ="飽食度 %d（%s）" % [Campaign.satiety, hunger["label"]]
 	_sat.add_theme_color_override("font_color", hunger["color"])
@@ -200,6 +212,12 @@ func _refresh() -> void:
 			show_armory()
 		"supply":
 			show_supply()
+
+
+func _hp_color() -> Color:
+	if Campaign.hp <= 35:
+		return UiKit.C_RED
+	return UiKit.C_ACCENT if Campaign.hp < 70 else UiKit.C_GREEN
 
 
 func _row(key: String, value: String, color := UiKit.C_MAIN) -> HBoxContainer:
@@ -226,12 +244,17 @@ func _refresh_info() -> void:
 	if selected == "home":
 		_info.add_child(HSeparator.new())
 		var hunger := Campaign.hunger_info(Campaign.satiety)
+		_info.add_child(_row("時間", "%s（每出征一次，日夜輪替）" % Campaign.time_name(),
+			COL_NIGHT if Campaign.is_night() else COL_DAY))
+		_info.add_child(_row("生命", "%d / %d（不會自己回復）" % [Campaign.hp, Campaign.MAX_HP], _hp_color()))
 		_info.add_child(_row("金幣", str(Campaign.gold), UiKit.C_ACCENT))
 		_info.add_child(_row("飽食度", "%d　%s" % [Campaign.satiety, Campaign.hunger_text(hunger)], hunger["color"]))
 		for d in Campaign.weapon_list():
 			if not Campaign.owns(d.id):
 				continue
 			var ammo := "子彈無限" if d.reserve < 0 else "子彈 %d" % int(Campaign.ammo.get(d.id, 0))
+			if bool(Campaign.lights.get(d.id, false)):
+				ammo += "　·　手電筒"
 			_info.add_child(_row(d.display_name, ammo))
 		_info.add_child(_row("累計擊殺", str(Campaign.kills_total)))
 		var tip := UiKit.label("點選地圖上的邦國查看情報。只能進攻與己方領土相鄰的邦國。", 16, UiKit.C_DIM, true)
@@ -240,7 +263,13 @@ func _refresh_info() -> void:
 
 	_info.add_child(HSeparator.new())
 	var tier: Dictionary = Campaign.TIERS[int(n["tier"])]
-	_info.add_child(_row("地形", "%s　·　%s" % [Campaign.MAP_NAMES[n["map"]], Campaign.SKY_NAMES[n["sky"]]]))
+	var done := Campaign.is_conquered(selected)
+	var night := Campaign.is_night() and not done
+	var sky: String = n["sky"] if done else Campaign.battle_sky(selected)
+	_info.add_child(_row("地形", "%s　·　%s" % [Campaign.MAP_NAMES[n["map"]], Campaign.SKY_NAMES[sky]],
+		COL_NIGHT if night else UiKit.C_MAIN))
+	if night:
+		_info.add_child(_row("夜戰", "敵人看不遠，部分守軍打著手電筒巡邏", COL_NIGHT))
 	_info.add_child(_row("守軍", "%d 人　·　強度 %s" % [n["count"], tier["label"]]))
 	_info.add_child(_row("佔領獎勵", "金幣 %d ＋ 擊殺獎金" % n["reward"], UiKit.C_ACCENT))
 	_info.add_child(_row("繳獲糧食", "飽食度 +%d" % n["loot"], UiKit.C_GREEN))
@@ -255,6 +284,9 @@ func _refresh_info() -> void:
 	elif Campaign.can_attack(selected):
 		var after := maxi(Campaign.satiety - int(n["march"]), 0)
 		var info := Campaign.hunger_info(after)
+		if Campaign.hp < Campaign.MAX_HP:
+			_info.add_child(UiKit.label("帶傷出征：生命 %d / %d（補給站可以治療）" % [Campaign.hp, Campaign.MAX_HP],
+				17, _hp_color(), true))
 		var warn := UiKit.label("抵達時飽食度 %d　%s" % [after, Campaign.hunger_text(info)], 17, info["color"], true)
 		_info.add_child(warn)
 		var go := UiKit.button("出征", _on_sortie, Vector2(0, 64), 28)
@@ -278,7 +310,7 @@ func _node_pos(n: Dictionary) -> Vector2:
 
 
 func _node_radius(id: String) -> float:
-	var base := minf(_canvas.size.x, _canvas.size.y) * 0.105
+	var base := minf(_canvas.size.x, _canvas.size.y) * 0.085
 	return base * (1.18 if id == "home" or id == "granary" else 1.0)
 
 
@@ -348,7 +380,7 @@ func _draw_map() -> void:
 			c.draw_arc(p, r * 1.12, 0.0, TAU, 48, Color(1.0, 0.8, 0.3, pulse), 3.0)
 
 		# 標記：己方畫旗子，敵方畫難度菱形
-		var mark := p + Vector2(0, -r * 0.42)
+		var mark := p + Vector2(0, -r * 0.46)
 		if Campaign.is_conquered(id):
 			c.draw_line(mark + Vector2(-7, 12), mark + Vector2(-7, -12), Color(0.95, 0.95, 0.85), 2.5)
 			c.draw_colored_polygon(PackedVector2Array([
@@ -356,20 +388,21 @@ func _draw_map() -> void:
 		else:
 			var tier := int(n["tier"])
 			for i in tier:
-				var q := mark + Vector2((i - (tier - 1) * 0.5) * 15.0, 0)
+				var q := mark + Vector2((i - (tier - 1) * 0.5) * 13.0, 0)
 				c.draw_colored_polygon(PackedVector2Array([
-					q + Vector2(0, -7), q + Vector2(6, 0), q + Vector2(0, 7), q + Vector2(-6, 0)]),
+					q + Vector2(0, -6), q + Vector2(5, 0), q + Vector2(0, 6), q + Vector2(-5, 0)]),
 					Color(col.r, col.g, col.b, 1.0).lightened(0.25))
 
-		var name_size := 23
-		c.draw_string_outline(font, p + Vector2(-r, 10), n["name"], HORIZONTAL_ALIGNMENT_CENTER, r * 2.0, name_size, 5,
+		var name_size := 20
+		var tw := r * 2.6
+		c.draw_string_outline(font, p + Vector2(-tw * 0.5, 9), n["name"], HORIZONTAL_ALIGNMENT_CENTER, tw, name_size, 5,
 			Color(0, 0, 0, 0.85))
-		c.draw_string(font, p + Vector2(-r, 10), n["name"], HORIZONTAL_ALIGNMENT_CENTER, r * 2.0, name_size, UiKit.C_MAIN)
+		c.draw_string(font, p + Vector2(-tw * 0.5, 9), n["name"], HORIZONTAL_ALIGNMENT_CENTER, tw, name_size, UiKit.C_MAIN)
 		var sub := "本國"
 		if id != "home":
 			sub = "已佔領" if Campaign.is_conquered(id) else "守軍 %d" % n["count"]
-		c.draw_string_outline(font, p + Vector2(-r, 31), sub, HORIZONTAL_ALIGNMENT_CENTER, r * 2.0, 15, 4, Color(0, 0, 0, 0.8))
-		c.draw_string(font, p + Vector2(-r, 31), sub, HORIZONTAL_ALIGNMENT_CENTER, r * 2.0, 15, Color(1, 1, 1, 0.75))
+		c.draw_string_outline(font, p + Vector2(-tw * 0.5, 27), sub, HORIZONTAL_ALIGNMENT_CENTER, tw, 14, 4, Color(0, 0, 0, 0.8))
+		c.draw_string(font, p + Vector2(-tw * 0.5, 27), sub, HORIZONTAL_ALIGNMENT_CENTER, tw, 14, Color(1, 1, 1, 0.75))
 
 	# 圖例
 	var legend := [[COL_OWN, "己方領土"], [COL_HOSTILE, "可進攻"], [COL_LOCKED, "尚未接壤"]]
@@ -496,7 +529,9 @@ func show_intro(first: bool) -> void:
 	var rules := UiKit.label(
 		"規則：每次出征都會消耗飽食度，越餓生命上限與移動速度越低。打贏可得金幣與糧食；" \
 		+ "金幣能在軍械庫買槍、補子彈、升級，或在補給站買食物與繃帶。" \
-		+ "子彈（包含手槍）用完要花錢補，打光就只剩小刀。戰死則整個戰役從頭開始。",
+		+ "子彈（包含手槍）用完要花錢補，打光就只剩小刀。生命值不會自己回復，受的傷會帶到下一場，" \
+		+ "要用繃帶或在補給站花錢治療。每出征一次，白天與夜晚就輪替一次；夜戰建議先替槍加裝手電筒。" \
+		+ "戰死則整個戰役從頭開始。",
 		17, UiKit.C_DIM, true)
 	rules.custom_minimum_size = Vector2(760, 0)
 	col.add_child(rules)
@@ -513,13 +548,15 @@ func _close_intro() -> void:
 # ---------------------------------------------------------------- 軍械庫
 
 func show_armory() -> void:
-	var col := _open_modal("armory", 1180.0)
-	col.add_theme_constant_override("separation", 10)
+	var col := _open_modal("armory", 1236.0)
+	col.add_theme_constant_override("separation", 9)
 	_header(col, "軍械庫", "金幣 %d" % Campaign.gold)
 	var legend := ""
 	for u in Campaign.UPGRADES:
 		legend += "%s：%s　　" % [u["name"], u["desc"]]
 	col.add_child(UiKit.label("升級（每項最多 %d 級）　%s" % [Campaign.UPGRADE_MAX, legend.strip_edges()], 15, UiKit.C_DIM))
+	col.add_child(UiKit.label(
+		"手電筒：每把槍各自加裝，戰場上按 F 開關。夜戰時照亮前方，但開著燈也更容易被敵人發現。", 15, UiKit.C_DIM))
 	for d in Campaign.weapon_list():
 		# 小刀隨身攜帶，不用買也不能升級
 		if not d.melee:
@@ -534,13 +571,13 @@ func _weapon_card(d: WeaponData) -> PanelContainer:
 	box.bg_color = Color(0.13, 0.115, 0.09, 0.9)
 	card.add_theme_stylebox_override("panel", box)
 	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 18)
+	row.add_theme_constant_override("separation", 14)
 	card.add_child(row)
 	var has := Campaign.owns(d.id)
 
 	# 名稱與數值
 	var info := VBoxContainer.new()
-	info.custom_minimum_size = Vector2(190, 0)
+	info.custom_minimum_size = Vector2(170, 0)
 	info.alignment = BoxContainer.ALIGNMENT_CENTER
 	info.add_child(UiKit.label(d.display_name, 25, UiKit.C_MAIN if has else UiKit.C_DIM))
 	var dmg := "%d×%d" % [int(round(d.damage)), d.pellets] if d.pellets > 1 else "%d" % int(round(d.damage))
@@ -561,7 +598,7 @@ func _weapon_card(d: WeaponData) -> PanelContainer:
 
 	# 子彈
 	var ammo := VBoxContainer.new()
-	ammo.custom_minimum_size = Vector2(230, 0)
+	ammo.custom_minimum_size = Vector2(212, 0)
 	ammo.alignment = BoxContainer.ALIGNMENT_CENTER
 	if d.reserve < 0:
 		ammo.add_child(UiKit.label("不用子彈", 18, UiKit.C_GREEN))
@@ -571,16 +608,24 @@ func _weapon_card(d: WeaponData) -> PanelContainer:
 		ammo.add_child(UiKit.label("子彈 %d / %d" % [have, cap], 18, UiKit.C_RED if have == 0 else UiKit.C_MAIN))
 		var mag_price: int = Campaign.SHOP[d.id]["mag_price"]
 		var b := UiKit.button("補 %d 發　金幣 %d" % [d.mag_size, mag_price], Campaign.buy_ammo.bind(d.id),
-			Vector2(230, 40), 17)
+			Vector2(212, 40), 16)
 		b.disabled = have >= cap or Campaign.gold < mag_price
 		ammo.add_child(b)
 	row.add_child(ammo)
+
+	# 手電筒
+	var lit := bool(Campaign.lights.get(d.id, false))
+	var lb := UiKit.button("手電筒　已加裝" if lit else "手電筒　金幣 %d" % Campaign.LIGHT_PRICE,
+		Campaign.buy_light.bind(d.id), Vector2(156, 50), 16)
+	lb.disabled = lit or Campaign.gold < Campaign.LIGHT_PRICE
+	lb.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(lb)
 
 	# 升級：每個項目一顆按鈕，顯示目前等級與下一級的價格
 	var ups := HBoxContainer.new()
 	ups.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	ups.alignment = BoxContainer.ALIGNMENT_END
-	ups.add_theme_constant_override("separation", 10)
+	ups.add_theme_constant_override("separation", 8)
 	for u in Campaign.UPGRADES:
 		var track: String = u["id"]
 		var lv := Campaign.upgrade_level(d.id, track)
@@ -588,7 +633,7 @@ func _weapon_card(d: WeaponData) -> PanelContainer:
 		var price := Campaign.upgrade_price(d.id, track)
 		var tail := "已滿" if price < 0 else "金幣 %d" % price
 		var ub := UiKit.button("%s %s　%s" % [u["name"], pips, tail],
-			Campaign.buy_upgrade.bind(d.id, track), Vector2(196, 50), 16)
+			Campaign.buy_upgrade.bind(d.id, track), Vector2(182, 50), 15)
 		ub.disabled = price < 0 or Campaign.gold < price
 		ub.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 		ups.add_child(ub)
@@ -599,33 +644,68 @@ func _weapon_card(d: WeaponData) -> PanelContainer:
 # ---------------------------------------------------------------- 補給站
 
 func show_supply() -> void:
-	var col := _open_modal("supply", 760.0)
+	var col := _open_modal("supply", 1000.0)
+	col.add_theme_constant_override("separation", 12)
 	_header(col, "補給站", "金幣 %d" % Campaign.gold)
+	var cols := HBoxContainer.new()
+	cols.add_theme_constant_override("separation", 28)
+	col.add_child(cols)
+	var bw := Vector2(450, 52)
+
+	# 左欄：糧食
+	var food := VBoxContainer.new()
+	food.custom_minimum_size = Vector2(450, 0)
+	food.add_theme_constant_override("separation", 10)
+	cols.add_child(food)
 	var hunger := Campaign.hunger_info(Campaign.satiety)
-	col.add_child(UiKit.label("飽食度 %d / 100　　%s" % [Campaign.satiety, Campaign.hunger_text(hunger)], 22, hunger["color"]))
-	col.add_child(UiKit.label(
+	food.add_child(UiKit.label("飽食度 %d / 100　　%s" % [Campaign.satiety, hunger["label"]], 22, hunger["color"]))
+	food.add_child(UiKit.label(
 		"每次出征都會消耗飽食度，抵達戰場時的飽食度決定那一場的生命上限與移動速度。糧食越買越貴。",
-		17, UiKit.C_DIM, true))
+		15, UiKit.C_DIM, true))
 	for i in Campaign.FOODS.size():
 		var f: Dictionary = Campaign.FOODS[i]
 		var price := Campaign.food_price(i)
-		var b := UiKit.button("%s　飽食度 +%d　　金幣 %d" % [f["name"], f["sat"], price], Campaign.buy_food.bind(i),
-			Vector2(520, 54), 21)
+		var b := UiKit.button("%s　飽食度 +%d　　金幣 %d" % [f["name"], f["sat"], price], Campaign.buy_food.bind(i), bw, 20)
 		b.disabled = Campaign.gold < price or Campaign.satiety >= 100
-		col.add_child(_centered(b))
-	# 繃帶
-	var bb := UiKit.button("繃帶　持有 %d / %d　　金幣 %d" % [Campaign.bandages, Campaign.BANDAGE_MAX, Campaign.BANDAGE_PRICE],
-		Campaign.buy_bandage, Vector2(520, 54), 21)
-	bb.disabled = Campaign.gold < Campaign.BANDAGE_PRICE or Campaign.bandages >= Campaign.BANDAGE_MAX
-	col.add_child(_centered(bb))
-	col.add_child(UiKit.label(
-		"繃帶：戰場上按 Q 包紮 %.1f 秒，回復 %d 生命。包紮時不能開槍、走得慢，先躲好再用。敵人不會掉治療包。" % [
-			Player.BANDAGE_TIME, Player.BANDAGE_HEAL], 16, UiKit.C_DIM, true))
-	col.add_child(HSeparator.new())
+		food.add_child(b)
 	for line in ["50 以上　溫飽：狀態正常", "25–49　飢餓：生命上限 85、移動速度 -8%",
 			"1–24　極度飢餓：生命上限 65、移動速度 -18%", "0　瀕臨餓死：生命上限 45、移動速度 -28%"]:
 		var text: String = line
-		col.add_child(UiKit.label(text, 16, UiKit.C_DIM))
+		food.add_child(UiKit.label(text, 15, UiKit.C_DIM))
+
+	# 右欄：治療與繃帶
+	var med := VBoxContainer.new()
+	med.custom_minimum_size = Vector2(450, 0)
+	med.add_theme_constant_override("separation", 10)
+	cols.add_child(med)
+	med.add_child(UiKit.label("生命 %d / %d" % [Campaign.hp, Campaign.MAX_HP], 22, _hp_color()))
+	med.add_child(UiKit.label(
+		"生命值不會自己回復：上一場受的傷會帶到下一場。可以在這裡花錢治療，或直接用掉身上的繃帶。",
+		15, UiKit.C_DIM, true))
+	var offer := Campaign.heal_offer()
+	var missing := Campaign.MAX_HP - Campaign.hp
+	var heal_text := "治療　生命已滿"
+	if missing > 0:
+		heal_text = "治療　生命 +%d　　金幣 %d" % [offer["hp"], offer["cost"]]
+		if int(offer["hp"]) <= 0:
+			heal_text = "治療　金幣不足"
+		elif int(offer["hp"]) < missing:
+			heal_text += "（錢只夠治一部分）"
+	var hb := UiKit.button(heal_text, Campaign.buy_heal, bw, 20)
+	hb.disabled = int(offer["hp"]) <= 0
+	med.add_child(hb)
+	var ub := UiKit.button("使用繃帶　生命 +%d　　持有 %d" % [Player.BANDAGE_HEAL, Campaign.bandages],
+		Campaign.use_bandage, bw, 20)
+	ub.disabled = Campaign.bandages <= 0 or missing <= 0
+	med.add_child(ub)
+	var bb := UiKit.button("購買繃帶　持有 %d / %d　　金幣 %d" % [Campaign.bandages, Campaign.BANDAGE_MAX, Campaign.BANDAGE_PRICE],
+		Campaign.buy_bandage, bw, 20)
+	bb.disabled = Campaign.gold < Campaign.BANDAGE_PRICE or Campaign.bandages >= Campaign.BANDAGE_MAX
+	med.add_child(bb)
+	med.add_child(UiKit.label(
+		"繃帶：戰場上按 Q 包紮 %.1f 秒，回復 %d 生命。包紮時不能開槍、走得慢，先躲好再用。敵人不會掉治療包。" % [
+			Player.BANDAGE_TIME, Player.BANDAGE_HEAL], 15, UiKit.C_DIM, true))
+	col.add_child(HSeparator.new())
 	col.add_child(_centered(UiKit.button("返回", close_modal, Vector2(220, 50))))
 
 
@@ -637,7 +717,7 @@ func show_victory() -> void:
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	col.add_child(title)
 	var body := UiKit.label(
-		"穀倉王都的大門打開了。六個邦國的水井、農田與糧倉，如今都插著灰穗邦的旗子。\n" \
+		"穀倉王都的大門打開了。整片荒原的水井、農田與糧倉，如今都插著灰穗邦的旗子。\n" \
 		+ "議會付清了尾款。這個冬天，沒有人會餓死——至少在灰穗邦的旗子底下不會。",
 		20, UiKit.C_MAIN, true)
 	body.custom_minimum_size = Vector2(720, 0)

@@ -296,6 +296,61 @@ static func mat(name: String) -> StandardMaterial3D:
 		"tree_dead":
 			m.albedo_color = Color(0.2, 0.16, 0.12)
 			m.roughness = 1.0
+		# ---- 港口 / 枯林 / 礦場 / 工廠 / 軍事基地用 ----
+		"rock":
+			m.albedo_texture = _texture("plaster", Color(0.47, 0.44, 0.4))
+			tri = 0.12
+			m.roughness = 1.0
+		"gravel":
+			m.albedo_texture = _texture("sand", Color(0.5, 0.48, 0.44))
+			tri = 0.22
+		"forest_floor":
+			m.albedo_texture = _texture("sand", Color(0.33, 0.29, 0.2))
+			tri = 0.18
+		"wood_light":
+			m.albedo_texture = _texture("planks", Color(0.62, 0.48, 0.3))
+			tri = 0.5
+		"log":
+			m.albedo_texture = _texture("planks", Color(0.36, 0.27, 0.18))
+			tri = 0.8
+		"sheet":
+			m.albedo_texture = _texture("corrug", Color(0.5, 0.52, 0.5))
+			tri = 0.5
+			m.roughness = 0.7
+		"hull":
+			m.albedo_texture = _texture("concrete", Color(0.2, 0.23, 0.27))
+			tri = 0.12
+			m.roughness = 0.6
+			m.metallic = 0.3
+		"hull_red":
+			m.albedo_color = Color(0.42, 0.14, 0.11)
+			m.roughness = 0.7
+		"white_paint":
+			m.albedo_texture = _texture("plaster", Color(0.8, 0.8, 0.77))
+			tri = 0.2
+		"yellow_paint":
+			m.albedo_color = Color(0.72, 0.56, 0.12)
+			m.metallic = 0.3
+			m.roughness = 0.6
+		"machine":
+			m.albedo_texture = _texture("concrete", Color(0.27, 0.36, 0.33))
+			tri = 0.35
+			m.metallic = 0.4
+			m.roughness = 0.55
+		"camo":
+			m.albedo_texture = _texture("plaster", Color(0.3, 0.33, 0.22))
+			tri = 0.5
+			m.roughness = 1.0
+		"rust_plain":
+			m.albedo_color = Color(0.3, 0.2, 0.14)
+			m.metallic = 0.3
+			m.roughness = 0.8
+		"glow":
+			m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			m.albedo_color = Color(1.0, 0.92, 0.7)
+		"fire":
+			m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			m.albedo_color = Color(1.0, 0.55, 0.15)
 		_:
 			m.albedo_color = Color(0.6, 0.6, 0.6)
 	if m.albedo_texture != null:

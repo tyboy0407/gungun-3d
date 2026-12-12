@@ -17,6 +17,11 @@ static func build(l: Level) -> void:
 	_block_ne(l)
 	_streets(l)
 	l.skyline(["plaster_d", "plaster_e", "brick"])
+	# 夜晚：路口與街邊的路燈、巷子裡的火桶
+	l.street_lamp(5.2, 5.4)
+	l.street_lamp(-5.2, -5.4)
+	l.street_lamp(-17.5, 5.5)
+	l.fire_barrel(-21.5, 19.2)
 
 	l.player_spawn = Vector3(0, 0.1, 27)
 	l.add_spawn("rifle", Vector3(-2, 0.1, 2), [Vector3(6, 0.1, 1)])

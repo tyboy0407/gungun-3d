@@ -46,8 +46,44 @@ static func mat(n: String) -> StandardMaterial3D:
 		"cloth":
 			m.albedo_color = Color(0.9, 0.88, 0.8)
 			m.roughness = 0.95
+		"torch_on":
+			m.albedo_color = Color(1.0, 0.97, 0.82)
+			m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	_mats[n] = m
 	return m
+
+
+## 槍上的手電筒要裝在哪裡（槍的座標系；鏡片朝 -Z）
+const TORCH_POS := {
+	"pistol": Vector3(0, -0.02, -0.085),
+	"rifle": Vector3(-0.038, 0.04, -0.42),
+	"shotgun": Vector3(-0.03, 0.045, -0.52),
+	"sniper": Vector3(-0.032, 0.046, -0.3),
+}
+
+
+## 在槍上加一支手電筒。回傳鏡片（開燈時換成發亮的材質）；節點 "Torch" 是燈頭的位置。
+static func add_torch(root: Node3D, id: String, viewmodel: bool) -> MeshInstance3D:
+	_vm = viewmodel
+	var pos: Vector3 = TORCH_POS.get(id, Vector3(-0.03, 0.04, -0.4))
+	var small := id == "pistol"
+	var radius := 0.011 if small else 0.014
+	var length := 0.06 if small else 0.1
+	var t := Node3D.new()
+	t.name = "Torch"
+	t.position = pos + Vector3(0, 0, -length * 0.5)
+	root.add_child(t)
+	_cyl(root, radius, length, pos, "poly")                                          # 燈身
+	_cyl(root, radius * 1.25, length * 0.3, pos + Vector3(0, 0, -length * 0.4), "metal")   # 燈頭
+	if not small:
+		_box(root, Vector3(0.018, 0.02, 0.03), pos + Vector3(0.016, 0, 0.01), "metal")      # 夾具
+	return _cyl(root, radius * 1.05, 0.004, pos + Vector3(0, 0, -length * 0.56), "lens")
+
+
+## 開關手電筒時換鏡片的材質
+static func set_torch_lens(lens: MeshInstance3D, on: bool) -> void:
+	if lens != null:
+		lens.material_override = mat("torch_on" if on else "lens")
 
 
 static func build(id: String, viewmodel: bool) -> Node3D:
