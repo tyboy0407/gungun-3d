@@ -96,6 +96,45 @@ static func add_torch(root: Node3D, id: String, viewmodel: bool) -> MeshInstance
 	return _cyl(root, radius * 1.05, 0.004, pos + Vector3(0, 0, -length * 0.56), "lens")
 
 
+## 消音管的尺寸：半徑、長度（公尺）。只有這裡列出的槍能裝。
+const SILENCER := {
+	"pistol": Vector2(0.0135, 0.13),
+	"rifle": Vector2(0.021, 0.2),
+}
+
+
+## 在槍口加一支消音管（節點 "Silencer"）。裝上／卸下用 set_silencer()。
+static func add_silencer(root: Node3D, id: String, viewmodel: bool) -> void:
+	if not SILENCER.has(id) or root.has_node("Silencer"):
+		return
+	_vm = viewmodel
+	var dim: Vector2 = SILENCER[id]
+	var mk: Node3D = root.get_node("Muzzle")
+	var rest: Vector3 = mk.get_meta("rest")
+	var s := Node3D.new()
+	s.name = "Silencer"
+	s.position = rest
+	s.set_meta("len", dim.y - 0.02)
+	root.add_child(s)
+	# 往後套住槍口 2 公分，其餘往前伸
+	_cyl(s, dim.x, dim.y, Vector3(0, 0, -dim.y * 0.5 + 0.02), "poly")
+	_cyl(s, dim.x * 1.08, dim.y * 0.16, Vector3(0, 0, 0.01), "metal")
+	_cyl(s, dim.x * 1.04, 0.012, Vector3(0, 0, -dim.y + 0.03), "metal")
+	s.visible = false
+
+
+## 裝上或卸下消音管：槍口（火光、彈道的起點）跟著往前或往後移
+static func set_silencer(root: Node3D, on: bool) -> void:
+	var s: Node3D = root.get_node_or_null("Silencer")
+	if s == null:
+		return
+	s.visible = on
+	var mk: Node3D = root.get_node("Muzzle")
+	var rest: Vector3 = mk.get_meta("rest")
+	var length: float = s.get_meta("len")
+	mk.position = rest + Vector3(0, 0, -length if on else 0.0)
+
+
 ## 開關手電筒時換鏡片的材質
 static func set_torch_lens(lens: MeshInstance3D, on: bool) -> void:
 	if lens != null:
@@ -159,6 +198,7 @@ static func _muzzle(p: Node3D, pos: Vector3) -> void:
 	var mk := Marker3D.new()
 	mk.name = "Muzzle"
 	mk.position = pos
+	mk.set_meta("rest", pos)
 	p.add_child(mk)
 
 

@@ -5,7 +5,8 @@ extends Node
 ## （白天與夜晚輪流，其中一場有直升機突襲）、測試撤退與戰死歸零，並把各畫面與十張地圖的截圖
 ## 存到指定資料夾，最後還原原本的存檔並結束。
 ## 另有幾個只跑一部分的模式：--ctest-night、--ctest-combat=地圖、--ctest-anim、
-## --ctest-big（兩張大型地圖）、--ctest-nade（投擲物）、--ctest-raid（突襲事件）。
+## --ctest-big（兩張大型地圖）、--ctest-nade（投擲物）、--ctest-raid（突襲事件）、
+## --ctest-limb（部位破壞、死亡動作、屍體、消音管）。
 
 var out_dir := ""
 var _backup := PackedByteArray()
@@ -657,8 +658,570 @@ func _run_anim_only() -> void:
 	get_tree().quit(1 if _fails > 0 else 0)
 
 
+## 測試時讓敵人暫時不理會屍體（潛行、夜戰、投擲物的檢查需要安靜的戰場），或恢復正常
+func _ignore_corpses(on: bool) -> void:
+	for n in get_tree().get_nodes_in_group("enemies"):
+		var e := n as Enemy
+		e._corpse_tick = -100000000 if on else 0
+
+
+## 屍體測試：記下每一次「發現屍體」的回報
+var g_found: Array = []
+
+
+func _note_corpse(_who: Enemy, corpse: Enemy) -> void:
+	g_found.append(corpse)
+
+
+## 用一台獨立的攝影機近拍（不會被玩家手上的槍和介面擋住）；拍完呼叫 _cam_off()
+var _cam: Camera3D
+
+
+func _cam_on(g: Game, pos: Vector3, target: Vector3) -> void:
+	if _cam == null or not is_instance_valid(_cam):
+		_cam = Camera3D.new()
+		_cam.fov = 55.0
+		g.add_child(_cam)
+	_cam.look_at_from_position(pos, target)
+	_cam.current = true
+	g._ui_root.visible = false
+
+
+func _cam_off(g: Game) -> void:
+	if _cam != null and is_instance_valid(_cam):
+		_cam.queue_free()
+	_cam = null
+	g.player.cam.current = true
+	g._ui_root.visible = true
+
+
+## 擊殺紀錄最新的一行字
+func _last_feed(g: Game) -> String:
+	var n := g.hud._feed.get_child_count()
+	if n == 0:
+		return ""
+	var row := g.hud._feed.get_child(n - 1) as Label
+	return row.text if row != null else ""
+
+
+## 模型所有零件在世界座標裡最低與最高的 y
+func _y_span(root: Node3D) -> Vector2:
+	var lo := INF
+	var hi := -INF
+	for n in root.find_children("*", "MeshInstance3D", true, false):
+		var mi: MeshInstance3D = n
+		if not mi.visible:
+			continue
+		var box := mi.get_aabb()
+		for i in 8:
+			var c := mi.global_transform * box.get_endpoint(i)
+			lo = minf(lo, c.y)
+			hi = maxf(hi, c.y)
+	return Vector2(lo, hi)
+
+
+## 把一個敵人搬到 at、面向 yaw，用指定的方式殺掉，拍下倒地途中與倒地後的畫面。回傳倒地的姿勢名稱。
+func _kill_shot(g: Game, e: Enemy, at: Vector3, yaw: float, how: String, tag: String) -> String:
+	e.set_physics_process(false)
+	e.global_position = at
+	e.rotation.y = yaw
+	e.velocity = Vector3.ZERO
+	e.force_update_transform()
+	var back := e.global_basis.z
+	var side := e.global_basis.x
+	_cam_on(g, at + side * 3.0 - back * 2.2 + Vector3(0, 1.5, 0), at + Vector3(0, 0.6, 0))
+	await _wait(0.3)
+	var from := at - back * 6.0
+	match how:
+		"front":
+			e.take_hit(9999.0, "body", back, from)
+		"behind":
+			e.take_hit(9999.0, "body", -back, from)
+		"side":
+			e.take_hit(9999.0, "body", side, from)
+		"head":
+			e.take_hit(9999.0, "head", back, from)
+		"grenade":
+			e.take_hit(9999.0, "body", back, from, "grenade")
+		_:
+			e.execute_kill(-back)
+	await _wait(0.2)
+	await _snap(tag + "_a")
+	await _wait(0.22)
+	await _snap(tag + "_b")
+	await _wait(1.4)
+	_cam_on(g, e.corpse_pos + side * 2.4 - back * 1.6 + Vector3(0, 2.0, 0), e.corpse_pos + Vector3(0, 0.1, 0))
+	await _wait(0.25)
+	await _snap(tag + "_c")
+	_cam_off(g)
+	var span := _y_span(e._model)
+	print("[ctest] death '", how, "' -> pose ", e.death_pose, ", body spans y ", snappedf(span.x - at.y, 0.01),
+		" .. ", snappedf(span.y - at.y, 0.01), ", gun at y ", snappedf(e._gun.global_position.y - at.y, 0.01))
+	_check("death %s: the body stays on the field, lying on the ground (pose %s, %.2f .. %.2f m)" % [
+		how, e.death_pose, span.x - at.y, span.y - at.y],
+		is_instance_valid(e) and Enemy.corpses.has(e) and not e.is_physics_processing()
+		and span.x - at.y > -0.25 and span.y - at.y < (1.15 if e.death_pose == "heap" else 0.8))
+	_check("death %s: the gun fell out of its hands onto the ground" % how,
+		e._gun.get_parent() == g.world and e._gun.global_position.y - at.y < 0.2)
+	return e.death_pose
+
+
+## 只測部位破壞、死亡動作、屍體與消音管（加上 --ctest-limb）
+func _run_limb_only() -> void:
+	await _wait(0.5)
+	Campaign.force_raid = false
+	var g := await _load_debug("desert", "day", 14)
+	var pl := g.player
+	var ws := pl.weapons
+	await _wait(1.0)
+	_hold_grenades(true)
+	_ignore_corpses(true)
+	for n in get_tree().get_nodes_in_group("enemies"):
+		n.set_physics_process(false)
+	print("[ctest] limb test: ", g.enemies_total, " enemies")
+	_check("range mode starts with the rifle in hand", ws.current == 1)
+	var used: Array = []
+
+	# ---- 姿勢：蹲下與跌坐（新的膝關節） ----
+	var pair := _face_off(g, 5.0, used)
+	_check("found an enemy with open ground in front of it", pair.size() == 2)
+	if pair.size() == 2:
+		var e0: Enemy = pair[0]
+		var side0 := e0.global_basis.x
+		var fwd0 := -e0.global_basis.z
+		var c0 := e0.global_position
+		_cam_on(g, c0 + fwd0 * 2.3 + side0 * 2.3 + Vector3(0, 1.3, 0), c0 + Vector3(0, 0.8, 0))
+		await _wait(0.2)
+		await _snap("l00_pose_stand")
+		_cam_on(g, c0 + side0 * 3.2 + Vector3(0, 1.0, 0), c0 + Vector3(0, 0.8, 0))
+		await _wait(0.2)
+		await _snap("l00_pose_stand_side")
+		e0._crouch = true
+		for i in 12:
+			e0._animate(0.1)
+		await _wait(0.2)
+		await _snap("l00_pose_crouch_side")
+		_cam_on(g, c0 + fwd0 * 2.3 + side0 * 2.3 + Vector3(0, 1.3, 0), c0 + Vector3(0, 0.6, 0))
+		await _wait(0.2)
+		await _snap("l00_pose_crouch")
+		var cr := _y_span(e0._model)
+		_check("crouch pose keeps the feet on the ground (lowest point %.2f m)" % (cr.x - e0.global_position.y),
+			cr.x - e0.global_position.y > -0.12)
+		e0._crouch = false
+		e0.leg_broken = true
+		for i in 14:
+			e0._animate(0.1)
+		await _wait(0.2)
+		await _snap("l00_pose_down")
+		_cam_on(g, c0 + side0 * 3.2 + Vector3(0, 1.0, 0), c0 + Vector3(0, 0.6, 0))
+		await _wait(0.2)
+		await _snap("l00_pose_down_side")
+		_cam_off(g)
+		var dn := _y_span(e0._model)
+		_check("sitting pose rests on the ground (%.2f .. %.2f m)" % [dn.x - e0.global_position.y, dn.y - e0.global_position.y],
+			dn.x - e0.global_position.y > -0.12 and dn.y - e0.global_position.y < 1.2)
+		e0.leg_broken = false
+		for i in 14:
+			e0._animate(0.1)
+
+	# ---- 手：真的開槍打手臂。打中一槍還不會廢，第二槍槍就掉了 ----
+	pair = _face_off(g, 5.0, used)
+	_check("arm: found an enemy to shoot at", pair.size() == 2)
+	if pair.size() == 2:
+		var e1: Enemy = pair[0]
+		var spot: Vector3 = pair[1]
+		used.append(e1)
+		e1.bandages = 1
+		# 子彈有散布，偶爾會偏到軀幹上：先把血量墊高，免得還沒測完人就死了
+		e1.hp = 400.0
+		var arm: Area3D = e1._hitboxes[3]
+		var arm_hits := 0
+		var broke_on := 0
+		for shot in 8:
+			_look_at(g, spot, arm.global_position)
+			await _wait(0.5)
+			if shot == 0:
+				await _snap("l01_aim_arm")
+			var before_a := e1._arm_dmg
+			await _tap("fire", 0.05)
+			await _wait(0.25)
+			if e1._arm_dmg > before_a + 10.0:
+				arm_hits += 1
+				if arm_hits == 1:
+					_check("arm: one rifle round in the arm (damage %.1f) is not enough to disarm" % e1._arm_dmg,
+						not e1.arm_broken and e1.armed())
+			if e1.arm_broken:
+				broke_on = arm_hits
+				break
+		print("[ctest] arm: ", arm_hits, " arm hits, hp left ", e1.hp, ", arm damage ", e1._arm_dmg)
+		e1.hp = minf(e1.hp, e1._max_hp * 0.8)
+		_check("arm: the second round in the arm disables it - gun drops, enemy unarmed (after %d arm hits)" % broke_on,
+			broke_on == 2 and e1.arm_broken and not e1.armed() and e1._gun.get_parent() == g.world
+			and e1.state != Enemy.St.DEAD)
+		_check("arm: the kill feed reports it (%s)" % _last_feed(g), _last_feed(g).begins_with("打落武器"))
+		# 讓他動起來：逃去找掩體、包紮、回來撿槍。沒有槍的期間不能開槍。
+		e1.set_physics_process(true)
+		var dmg0 := pl.damage_taken
+		var fired_unarmed := false
+		var saw_heal := false
+		var saw_cover := false
+		var rearmed_at := -1
+		for i in 80:
+			await _wait(0.25)
+			if i == 3:
+				_look_at(g, spot, e1.global_position + Vector3(0, 1.0, 0))
+				await _wait(0.05)
+				await _snap("l02_disarmed")
+			if e1.mode == Enemy.Mode.HEAL:
+				saw_heal = true
+			if e1.mode == Enemy.Mode.TO_COVER or e1.mode == Enemy.Mode.HIDE:
+				saw_cover = true
+			if not e1.armed() and (e1._radar_t > 0.0 or pl.damage_taken > dmg0):
+				fired_unarmed = true
+			if e1.armed():
+				rearmed_at = i
+				break
+		print("[ctest] arm: took cover ", saw_cover, ", bandaged ", saw_heal, ", re-armed after ", rearmed_at * 0.25, " s, hp ", e1.hp)
+		_check("arm: a disarmed enemy cannot shoot", not fired_unarmed)
+		_check("arm: it bandaged the arm and picked the gun back up (bandages %d)" % e1.bandages,
+			saw_heal and rearmed_at >= 0 and e1.bandages == 0 and not e1.arm_broken
+			and e1._gun.get_parent() == e1._upper)
+		_look_at(g, spot, e1.global_position + Vector3(0, 1.0, 0))
+		var shoots := false
+		for i in 60:
+			await _wait(0.25)
+			if e1._radar_t > 0.0:
+				shoots = true
+				break
+		_check("arm: once re-armed it fights again", shoots)
+		e1.set_physics_process(false)
+
+	# ---- 手：沒有繃帶的人一直沒辦法開槍 ----
+	pair = _face_off(g, 7.0, used)
+	_check("arm: found a second enemy", pair.size() == 2)
+	var no_gun: Enemy = null
+	if pair.size() == 2:
+		no_gun = pair[0]
+		var spot2: Vector3 = pair[1]
+		used.append(no_gun)
+		no_gun.bandages = 0
+		_look_at(g, spot2, no_gun.global_position + Vector3(0, 1.0, 0))
+		await _wait(0.2)
+		no_gun.take_hit(Enemy.ARM_BREAK + 5.0, "arms", -no_gun.global_basis.z, pl.global_position)
+		no_gun.set_physics_process(true)
+		var dmg1 := pl.damage_taken
+		var d0 := no_gun.global_position.distance_to(pl.global_position)
+		var fired := false
+		for i in 36:
+			await _wait(0.25)
+			if no_gun._radar_t > 0.0 or pl.damage_taken > dmg1:
+				fired = true
+		await _snap("l03_unarmed_no_bandage")
+		print("[ctest] arm (no bandage): mode ", no_gun.mode, ", sees player ", no_gun._sees, ", distance ", snappedf(d0, 0.1),
+			" -> ", snappedf(no_gun.global_position.distance_to(pl.global_position), 0.1))
+		_check("arm: without a bandage it stays unarmed and never fires", not fired and no_gun.arm_broken and not no_gun.armed())
+		_check("arm: it ran for cover or backed away instead of standing there",
+			no_gun.mode == Enemy.Mode.HIDE or no_gun.mode == Enemy.Mode.TO_COVER or not no_gun._sees
+			or no_gun.global_position.distance_to(pl.global_position) > d0 + 1.5)
+		no_gun.set_physics_process(false)
+
+	# ---- 腳：打兩槍倒地，動不了但還是會開槍；有繃帶包紮後才站得起來 ----
+	pair = _face_off(g, 8.0, used)
+	_check("leg: found an enemy to shoot at", pair.size() == 2)
+	var sitter: Enemy = null
+	if pair.size() == 2:
+		sitter = pair[0]
+		var spot3: Vector3 = pair[1]
+		used.append(sitter)
+		sitter.bandages = 0
+		var knee := sitter.global_position + Vector3(0, 0.45, 0)
+		_look_at(g, spot3, knee)
+		await _wait(0.4)
+		await _tap("fire", 0.05)
+		await _wait(0.3)
+		_check("leg: the first round hits the legs (leg damage %.1f) without crippling yet" % sitter._leg_dmg,
+			sitter._leg_dmg > 10.0 and not sitter.leg_broken)
+		_look_at(g, spot3, knee)
+		await _wait(0.4)
+		await _tap("fire", 0.05)
+		await _wait(0.3)
+		_check("leg: the second round cripples it (leg damage %.1f)" % sitter._leg_dmg,
+			sitter.leg_broken and sitter.state != Enemy.St.DEAD and sitter.armed())
+		_check("leg: the kill feed reports it (%s)" % _last_feed(g), _last_feed(g).begins_with("打傷腿部"))
+		sitter.set_physics_process(true)
+		var at0 := sitter.global_position
+		var dmg2 := pl.damage_taken
+		var shot_back := false
+		for i in 24:
+			await _wait(0.25)
+			if sitter._radar_t > 0.0 or pl.damage_taken > dmg2:
+				shot_back = true
+			if i == 8:
+				_look_at(g, spot3, sitter.global_position + Vector3(0, 0.6, 0))
+				await _wait(0.05)
+				await _snap("l04_leg_down")
+		_check("leg: a crippled enemy cannot move (moved %.2f m, sitting %.2f)" % [
+			sitter.global_position.distance_to(at0), sitter._down_k],
+			sitter.global_position.distance_to(at0) < 0.3 and sitter._down_k > 0.9)
+		_check("leg: but it still shoots from the ground", shot_back)
+		_check("leg: its head is down at sitting height (%.2f m)" % sitter._hitboxes[0].position.y,
+			sitter._hitboxes[0].position.y < 1.1)
+		_check("leg: with no bandage it stays down", sitter.leg_broken)
+		# 給他一個繃帶：停火幾秒後會包紮，然後站起來繼續行動
+		sitter.bandages = 1
+		var up_at := -1
+		for i in 60:
+			await _wait(0.25)
+			if not sitter.leg_broken:
+				up_at = i
+				break
+		_check("leg: with a bandage it patches the leg and gets up (after %.1f s, bandages %d)" % [up_at * 0.25, sitter.bandages],
+			up_at >= 0 and sitter.bandages == 0)
+		var walked := 0.0
+		for i in 40:
+			await _wait(0.25)
+			walked = maxf(walked, sitter.global_position.distance_to(at0))
+			if walked > 0.8:
+				break
+		_check("leg: once patched up it can move again (%.1f m, sitting %.2f)" % [walked, sitter._down_k],
+			walked > 0.8 and sitter._down_k < 0.3)
+		await _snap("l05_leg_recovered")
+		# 再打廢一次，等一下拍坐著死掉的樣子
+		sitter.take_hit(Enemy.LEG_BREAK * 1.3, "legs", -sitter.global_basis.z, pl.global_position)
+		await _wait(1.0)
+		_check("leg: can be crippled again after recovering", sitter.leg_broken)
+		sitter.set_physics_process(false)
+
+	# ---- 死亡動作：依中彈方向倒下，屍體留在場上 ----
+	var lane := _open_lane(g, 27.0)
+	_check("found an open lane for the death poses", lane.size() == 2)
+	var lane_p: Vector3 = lane[0] if lane.size() == 2 else Vector3(0, 0.1, 26)
+	var lane_yaw := deg_to_rad(float(lane[1]) if lane.size() == 2 else 0.0)
+	var lane_dir := Vector3.FORWARD.rotated(Vector3.UP, lane_yaw)
+	var fresh: Array[Enemy] = []
+	for n in get_tree().get_nodes_in_group("enemies"):
+		var en := n as Enemy
+		if not used.has(en):
+			fresh.append(en)
+	print("[ctest] ", fresh.size(), " untouched enemies left for the death and corpse checks")
+	var hows := ["front", "behind", "side", "head", "grenade", "execute"]
+	var steps := [5.0, 8.0, 11.0, 14.0, 21.5, 24.5]
+	var wants := {"front": "back", "behind": "front", "head": "back", "grenade": "back", "execute": "front"}
+	var first_corpse: Enemy = null
+	var first_t := 0
+	var kills0 := g.kills
+	for i in hows.size():
+		var victim: Enemy = null
+		if i == 0 and no_gun != null:
+			victim = no_gun
+		elif not fresh.is_empty():
+			victim = fresh.pop_back()
+		if victim == null:
+			_check("ran out of enemies for death pose %s" % hows[i], false)
+			continue
+		var how: String = hows[i]
+		var at := lane_p + lane_dir * float(steps[i])
+		at.y = lane_p.y - 0.1
+		var pose := await _kill_shot(g, victim, at, lane_yaw, how, "l1%d_death_%s" % [i, how])
+		if wants.has(how):
+			_check("death %s: falls the way the hit pushed it (%s)" % [how, pose], pose == str(wants[how]))
+		else:
+			_check("death %s: topples sideways or finds another way down (%s)" % [how, pose], pose != "")
+		if first_corpse == null:
+			first_corpse = victim
+			first_t = Time.get_ticks_msec()
+	_check("every death counted as a kill (%d)" % (g.kills - kills0), g.kills - kills0 == hows.size())
+	if sitter != null:
+		var seat_at := lane_p + lane_dir * 17.0 + Vector3(0, -0.1, 0)
+		var pose_s := await _kill_shot(g, sitter, seat_at, lane_yaw, "front", "l17_death_sitting")
+		_check("death while sitting: slumps onto its back where it sat (%s)" % pose_s, pose_s == "back")
+
+	# ---- 屍體：巡邏的人看到會警戒並過去搜索；背後的看不到；同一個現場不會再驚動第二次 ----
+	if not fresh.is_empty():
+		var watcher: Enemy = fresh.pop_back()
+		var found: Array = []
+		g_found = found
+		watcher.found_corpse.connect(_note_corpse)
+		# 站在那排屍體的起點、背對它們。視力調到幾乎看不見，這樣他不會因為看到玩家而開戰。
+		var w_at := lane_p + lane_dir * 0.3 + Vector3(0, -0.1, 0)
+		watcher.global_position = w_at
+		watcher.rotation.y = lane_yaw + PI
+		watcher.stationary = true
+		watcher.state = Enemy.St.PATROL
+		watcher._sight = 0.3
+		watcher._awareness = 0.0
+		watcher._known_corpses.clear()
+		watcher._corpse_tick = 0
+		watcher.force_update_transform()
+		g._look(lane_p + lane_dir * 12.0 + Vector3(0, 0.05, 0), rad_to_deg(lane_yaw) + 180.0, -4.0)
+		watcher.set_physics_process(true)
+		await _wait(2.5)
+		_check("corpse: bodies behind a patrolling enemy go unnoticed (state %d, %d reports)" % [watcher.state, found.size()],
+			watcher.state == Enemy.St.PATROL and found.is_empty())
+		# 轉過身來：最近的屍體就在 4 公尺外
+		watcher.rotation.y = lane_yaw
+		watcher.force_update_transform()
+		var noticed := false
+		for i in 16:
+			await _wait(0.25)
+			if watcher.state == Enemy.St.ALERT:
+				noticed = true
+				break
+		_cam_on(g, w_at - lane_dir * 2.5 + lane_dir.cross(Vector3.UP) * 1.5 + Vector3(0, 2.4, 0), w_at + lane_dir * 5.0)
+		await _wait(0.15)
+		await _snap("l20_corpse_found")
+		_cam_off(g)
+		var near := 99.0
+		for c in Enemy.corpses:
+			near = minf(near, c.corpse_pos.distance_to(watcher._invest))
+		_check("corpse: a patrolling enemy that sees a body goes on alert and heads for it (state %d, target %.1f m from a body)" % [
+			watcher.state, near], noticed and near < 2.5 and found.size() == 1)
+		_check("corpse: the player is told a body was found", g._corpse_note > 0.0)
+		# 回到巡邏後，同一個現場的屍體不會再讓他警戒（12 公尺外的另一堆屍體算另一個現場，可以再警戒一次）
+		var first_target := watcher._invest
+		var alarms := 1
+		var repeat := false
+		for round in 3:
+			watcher.state = Enemy.St.PATROL
+			watcher._awareness = 0.0
+			watcher.rotation.y = lane_yaw
+			await _wait(2.5)
+			if watcher.state == Enemy.St.PATROL:
+				break
+			alarms += 1
+			if watcher._invest.distance_to(first_target) < 8.0:
+				repeat = true
+		_check("corpse: the same bodies do not alarm him twice (%d alarms for %d bodies, final state %d)" % [
+			alarms, Enemy.corpses.size(), watcher.state],
+			not repeat and alarms <= 2 and watcher.state == Enemy.St.PATROL and found.size() == alarms)
+		# 沒有槍的人看到屍體也不會跑去查看
+		watcher.set_physics_process(false)
+		watcher.take_hit(Enemy.ARM_BREAK + 5.0, "arms", Vector3.FORWARD, watcher.global_position)
+		watcher.state = Enemy.St.PATROL
+		watcher._known_corpses.clear()
+		watcher.rotation.y = lane_yaw
+		watcher.force_update_transform()
+		var reports := found.size()
+		watcher.set_physics_process(true)
+		await _wait(2.0)
+		_check("corpse: an unarmed enemy does not go investigating (state %d)" % watcher.state,
+			watcher.state != Enemy.St.ALERT and found.size() == reports)
+		watcher.set_physics_process(false)
+	else:
+		_check("not enough enemies left for the corpse checks", false)
+	# 屍體不會消失（以前 12 秒後會沉進地面）
+	if first_corpse != null:
+		var waited := (Time.get_ticks_msec() - first_t) / 1000.0
+		if waited < 15.0:
+			await _wait(15.0 - waited)
+		_check("corpses never despawn (%d bodies on the field after %.0f s)" % [Enemy.corpses.size(), maxf(waited, 15.0)],
+			is_instance_valid(first_corpse) and first_corpse.is_inside_tree() and first_corpse._model.visible
+			and first_corpse._model.position.y > -0.1 and Enemy.corpses.size() >= hows.size())
+		_look_at(g, lane_p + Vector3(0, 0.05, 0) - lane_dir * 1.0, lane_p + lane_dir * 12.0)
+		await _wait(0.3)
+		await _snap("l21_bodies_remain")
+	g._leave()
+
+	# ---- 消音管：重新載入一場乾淨的戰鬥 ----
+	g = await _load_debug("desert", "day")
+	pl = g.player
+	ws = pl.weapons
+	await _wait(1.0)
+	_hold_grenades(true)
+	_ignore_corpses(true)
+	_check("silencer: the rifle and pistol can take one, the sniper and shotgun cannot (%s)" % [ws.silencers],
+		ws.silencers[0] and ws.silencers[1] and not ws.silencers[2] and not ws.silencers[3] and not ws.silencers[4])
+	_check("silencer: range mode starts with it off", not ws.is_silenced())
+	var listener := _unaware_enemy(g, 15.0, [])
+	_check("silencer: found an unaware enemy with 15 m of open ground behind it", listener != null)
+	for n in get_tree().get_nodes_in_group("enemies"):
+		if n != listener:
+			n.set_physics_process(false)
+	if listener != null:
+		_stand_behind(g, listener, 15.0, 55.0)
+		await _wait(0.4)
+		var model := ws._models[1]
+		var muzzle0: Vector3 = (model.get_node("Muzzle") as Node3D).position
+		await _tap("silencer")
+		await _wait(0.2)
+		await _snap("l30_silencer_fitting")
+		await _wait(0.7)
+		var sil_node := model.get_node_or_null("Silencer") as Node3D
+		_check("silencer: X screws it on (muzzle moved %.2f m forward)" % (muzzle0.z - (model.get_node("Muzzle") as Node3D).position.z),
+			ws.is_silenced() and sil_node != null and sil_node.visible
+			and (model.get_node("Muzzle") as Node3D).position.z < muzzle0.z - 0.1)
+		_check("silencer: the HUD shows it (%s)" % g.hud._sil.text, g.hud._sil.visible and g.hud._sil.text.contains("裝上"))
+		g._look(pl.global_position, rad_to_deg(pl.yaw), 0.0)
+		await _wait(0.3)
+		await _snap("l31_silencer_on")
+		_stand_behind(g, listener, 15.0, 55.0)
+		await _wait(0.3)
+		var shots0 := ws.shots_total
+		_press("fire", true)
+		await _wait(0.35)
+		_press("fire", false)
+		await _wait(0.6)
+		var woke := 0
+		for n in get_tree().get_nodes_in_group("enemies"):
+			var en2 := n as Enemy
+			if en2.state != Enemy.St.PATROL and en2.global_position.distance_to(pl.global_position) > 8.0:
+				woke += 1
+		_check("silencer: %d suppressed rounds 15 m behind an enemy go unheard (state %d, %d others alerted)" % [
+			ws.shots_total - shots0, listener.state, woke],
+			ws.shots_total - shots0 >= 2 and listener.state == Enemy.St.PATROL and woke == 0)
+		_check("silencer: no muzzle flash to give you away at night", pl._reveal_t <= 0.0)
+		await _tap("silencer")
+		await _wait(0.9)
+		_check("silencer: X takes it off again", not ws.is_silenced() and not sil_node.visible
+			and is_equal_approx((model.get_node("Muzzle") as Node3D).position.z, muzzle0.z))
+		_stand_behind(g, listener, 15.0, 55.0)
+		await _wait(0.3)
+		await _tap("fire", 0.05)
+		await _wait(0.4)
+		_check("silencer: the same shot without it is heard (state %d)" % listener.state,
+			listener.state != Enemy.St.PATROL and pl._reveal_t > 0.0)
+	# 手槍也能裝；狙擊槍不行
+	ws.switch_to(0)
+	await _wait(0.6)
+	await _tap("silencer")
+	await _wait(0.9)
+	_check("silencer: fits the pistol too", ws.current == 0 and ws.is_silenced())
+	g._look(pl.global_position, rad_to_deg(pl.yaw), 0.0)
+	await _wait(0.2)
+	await _snap("l32_silencer_pistol")
+	var p_shots := ws.shots_total
+	await _tap("fire", 0.05)
+	await _wait(0.3)
+	_check("silencer: the silenced pistol fires", ws.shots_total == p_shots + 1)
+	ws.switch_to(2)
+	await _wait(0.9)
+	await _tap("silencer")
+	await _wait(0.9)
+	_check("silencer: nothing happens on the sniper rifle", ws.current == 2 and not ws.has_silencer() and not ws.is_silenced()
+		and not g.hud._sil.visible)
+	# 觸控介面的「消音」按鈕
+	ws.switch_to(1)
+	await _wait(0.7)
+	g._force_touch = true
+	g.set_touch_mode(true)
+	await _wait(0.3)
+	await _snap("l33_touch_silencer")
+	_check("silencer: touch button appears for the rifle", g.touch._usable("sil"))
+	g.touch._button_down("sil")
+	await _wait(0.9)
+	_check("silencer: the touch button toggles it", ws.is_silenced())
+	g.set_touch_mode(false)
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	g._leave()
+	print("[ctest] done, failures=", _fails)
+	get_tree().quit(1 if _fails > 0 else 0)
+
+
 func _run() -> void:
 	DirAccess.make_dir_recursive_absolute(out_dir)
+	if OS.get_cmdline_user_args().has("--ctest-limb"):
+		await _run_limb_only()
+		return
 	if OS.get_cmdline_user_args().has("--ctest-night"):
 		await _run_night_only()
 		return
@@ -711,6 +1274,8 @@ func _run() -> void:
 	_check("no grenades at the start, and none affordable beyond the purse",
 		Campaign.grenade_total() == 0)
 	_check("cannot fit a flashlight to a gun you do not own", not Campaign.buy_light("rifle"))
+	_check("no silencers at the start, and none for a gun you do not own",
+		Campaign.silencers.is_empty() and not Campaign.buy_silencer("rifle"))
 	_check("cannot sortie to a locked nation", not Campaign.begin_battle("granary"))
 	_map().selected = "granary"
 	_map()._refresh_info()
@@ -808,6 +1373,16 @@ func _run() -> void:
 		and bool(Campaign.lights.get("rifle", false)))
 	_check("cannot fit a second flashlight to the same gun", not Campaign.buy_light("rifle"))
 	_check("fit a flashlight to the pistol", Campaign.buy_light("pistol"))
+	# 消音管：只有步槍和手槍能裝，每把各買一支
+	var gold_s := Campaign.gold
+	_check("fit a silencer to the rifle", Campaign.buy_silencer("rifle") and Campaign.gold == gold_s - Campaign.SILENCER_PRICE
+		and bool(Campaign.silencers.get("rifle", false)) and not Campaign.silencers.has("pistol"))
+	_check("cannot fit a second silencer to the same gun", not Campaign.buy_silencer("rifle"))
+	_check("the sniper rifle and shotgun cannot take a silencer", not Campaign.buy_silencer("sniper")
+		and not Campaign.buy_silencer("shotgun") and not Campaign.buy_silencer("knife")
+		and Campaign.gold == gold_s - Campaign.SILENCER_PRICE)
+	_check("fit a silencer to the pistol", Campaign.buy_silencer("pistol") and bool(Campaign.silencers.get("pistol", false))
+		and Campaign.gold == gold_s - Campaign.SILENCER_PRICE * 2)
 	# 投擲物：三種加起來最多三個，可以退回換別種
 	var gold_g := Campaign.gold
 	_check("buy two frags and a smoke", Campaign.buy_grenade("frag") and Campaign.buy_grenade("frag")
@@ -903,8 +1478,8 @@ func _run() -> void:
 	await _snap("b9_death")
 	_check("death wipes the run", not Campaign.active and Campaign.conquered.is_empty()
 		and Campaign.gold == 0 and Campaign.deaths == deaths0 + 1)
-	_check("death also resets health, time, flashlights and grenades", Campaign.hp == Campaign.MAX_HP and Campaign.clock == 0
-		and Campaign.lights.is_empty() and Campaign.grenade_total() == 0)
+	_check("death also resets health, time, flashlights, silencers and grenades", Campaign.hp == Campaign.MAX_HP and Campaign.clock == 0
+		and Campaign.lights.is_empty() and Campaign.silencers.is_empty() and Campaign.grenade_total() == 0)
 	g.to_map()
 	await _wait_scene(false)
 	await _wait(0.3)
@@ -983,6 +1558,8 @@ func _hold_grenades(hold: bool) -> void:
 
 func _test_stealth(g: Game) -> void:
 	_hold_grenades(true)
+	# 這裡測的是潛行本身：處決留下的屍體先不要驚動其他人（屍體的檢查在 --ctest-limb）
+	_ignore_corpses(true)
 	await get_tree().process_frame
 	var pl := g.player
 	var ws := pl.weapons
@@ -1188,6 +1765,14 @@ func _test_combat(g: Game, id: String, tag: String) -> void:
 		for row in trace[nearest_e]:
 			print("[ctest] ", row)
 	if patient != null and is_instance_valid(patient):
+		# 電腦忙的時候遊戲時間會走得比較慢：還沒包紮完就再多等幾秒
+		var extra := 0
+		while extra < 32 and patient.state != Enemy.St.DEAD and patient.bandages > 0:
+			await _wait(0.25)
+			extra += 1
+		if extra > 0:
+			print("[ctest] ", id, " wounded enemy needed ", extra * 0.25, " s more (mode ", patient.mode, ", sees ", patient._sees,
+				", lost ", snappedf(patient._lost_t, 0.1), ", fps ", Engine.get_frames_per_second(), ")")
 		_check("%s: wounded enemy hid and bandaged itself (hp %.0f -> %.0f)" % [id, hp0, patient.hp],
 			patient.bandages == 0 and patient.hp >= hp0 + 25.0)
 
@@ -1266,6 +1851,8 @@ func _battle(id: String, index: int, pistol_only: bool) -> void:
 		await _test_stealth(g)
 	else:
 		_check("%s: bandages carried into battle (%d)" % [id, g.player.bandages], g.player.bandages == Campaign.bandages)
+		_check("%s: silencers bought in the armory are on the guns, fitted by default %s" % [id, ws.silenced],
+			ws.silencers == [true, true, false, false, false] and ws.silenced == [true, true, false, false, false])
 		_check("%s: grenades carried into battle %s" % [id, g.player.grenades],
 			g.player.grenade_total() == Campaign.grenade_total()
 			and g.player.grenade_count("frag") == Campaign.grenade_count("frag"))
@@ -1637,6 +2224,10 @@ func _preview(map: String, sky: String) -> void:
 	if night:
 		await _tap("flashlight")
 		await _wait(0.3)
+		if not g.player.weapons.torch_on():
+			print("[ctest] preview ", map, "/", sky, ": light_on ", g.player.weapons.light_on, " has_torch ",
+				g.player.weapons.has_torch(), " active ", g.player.weapons.active, " current ", g.player.weapons.current,
+				" fps ", Engine.get_frames_per_second())
 		_check("preview %s/%s: flashlight on" % [map, sky], g.player.weapons.torch_on())
 		await _snap(tag + "_1b_torch")
 	var views := _views(map)

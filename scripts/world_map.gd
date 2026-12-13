@@ -255,6 +255,8 @@ func _refresh_info() -> void:
 			var ammo := "子彈無限" if d.reserve < 0 else "子彈 %d" % int(Campaign.ammo.get(d.id, 0))
 			if bool(Campaign.lights.get(d.id, false)):
 				ammo += "　·　手電筒"
+			if bool(Campaign.silencers.get(d.id, false)):
+				ammo += "　·　消音管"
 			_info.add_child(_row(d.display_name, ammo))
 		var nades := ""
 		for k in Grenade.ORDER:
@@ -540,6 +542,7 @@ func show_intro(first: bool) -> void:
 		+ "金幣能在軍械庫買槍、補子彈、升級，或在補給站買食物、繃帶與投擲物（手榴彈、閃光彈、煙霧彈，一場最多帶 3 個）。" \
 		+ "子彈（包含手槍）用完要花錢補，打光就只剩小刀。生命值不會自己回復，受的傷會帶到下一場，" \
 		+ "要用繃帶或在補給站花錢治療。每出征一次，白天與夜晚就輪替一次；夜戰建議先替槍加裝手電筒。" \
+		+ "步槍與手槍可以加裝消音管，槍聲傳不遠；但倒下的屍體會留在原地，被巡邏的守軍看到一樣會引來搜索。" \
 		+ "戰死則整個戰役從頭開始。",
 		17, UiKit.C_DIM, true)
 	rules.custom_minimum_size = Vector2(760, 0)
@@ -566,6 +569,9 @@ func show_armory() -> void:
 	col.add_child(UiKit.label("升級（每項最多 %d 級）　%s" % [Campaign.UPGRADE_MAX, legend.strip_edges()], 15, UiKit.C_DIM))
 	col.add_child(UiKit.label(
 		"手電筒：每把槍各自加裝，戰場上按 F 開關。夜戰時照亮前方，但開著燈也更容易被敵人發現。", 15, UiKit.C_DIM))
+	col.add_child(UiKit.label(
+		"消音管：步槍與手槍可以加裝，戰場上按 X 裝卸。裝上後槍聲只傳得到幾公尺外，夜裡也看不到槍口火光；傷害不變。",
+		15, UiKit.C_DIM))
 	for d in Campaign.weapon_list():
 		# 小刀隨身攜帶，不用買也不能升級
 		if not d.melee:
@@ -627,8 +633,22 @@ func _weapon_card(d: WeaponData) -> PanelContainer:
 	var lb := UiKit.button("手電筒　已加裝" if lit else "手電筒　金幣 %d" % Campaign.LIGHT_PRICE,
 		Campaign.buy_light.bind(d.id), Vector2(156, 50), 16)
 	lb.disabled = lit or Campaign.gold < Campaign.LIGHT_PRICE
-	lb.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	row.add_child(lb)
+	if Campaign.can_silence(d.id):
+		# 能裝消音管的槍：兩顆按鈕上下疊在同一欄
+		var mods := VBoxContainer.new()
+		mods.alignment = BoxContainer.ALIGNMENT_CENTER
+		mods.add_theme_constant_override("separation", 4)
+		lb.custom_minimum_size = Vector2(156, 36)
+		mods.add_child(lb)
+		var quiet := bool(Campaign.silencers.get(d.id, false))
+		var sb := UiKit.button("消音管　已加裝" if quiet else "消音管　金幣 %d" % Campaign.SILENCER_PRICE,
+			Campaign.buy_silencer.bind(d.id), Vector2(156, 36), 16)
+		sb.disabled = quiet or Campaign.gold < Campaign.SILENCER_PRICE
+		mods.add_child(sb)
+		row.add_child(mods)
+	else:
+		lb.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		row.add_child(lb)
 
 	# 升級：每個項目一顆按鈕，顯示目前等級與下一級的價格
 	var ups := HBoxContainer.new()

@@ -13,6 +13,7 @@ var damage := 30.0
 ## 一次射出的彈丸數（散彈槍 > 1）
 var pellets := 1
 var head_mult := 4.0
+## 打中腿或手臂的傷害倍率
 var leg_mult := 0.75
 var mag_size := 12
 ## 備彈量，-1 代表不用子彈（小刀）
@@ -62,7 +63,7 @@ var falloff_min := 0.6
 
 var sound := "pistol"
 var volume := 0.0
-## 槍聲能被多遠的敵人聽見（公尺）
+## 槍聲能被多遠的敵人聽見（公尺）。裝了消音管會再乘上 WeaponSystem.SILENCED_NOISE。
 var noise_radius := 22.0
 ## 射擊後的拉栓／上膛動畫："" / "pump" / "bolt"
 var cycle := ""

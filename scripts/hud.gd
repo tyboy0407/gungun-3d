@@ -22,6 +22,7 @@ var _time: Label
 var _notice: Label
 var _bandage: Label
 var _torch: Label
+var _sil: Label
 var _nade: Label
 var _prompt: Label
 var _slots: Array[Label] = []
@@ -57,6 +58,7 @@ func _ready() -> void:
 	_notice = _label(20, C_ACCENT, HORIZONTAL_ALIGNMENT_CENTER)
 	_bandage = _label(19, C_MAIN)
 	_torch = _label(17, C_DIM, HORIZONTAL_ALIGNMENT_RIGHT)
+	_sil = _label(17, C_DIM, HORIZONTAL_ALIGNMENT_RIGHT)
 	_nade = _label(17, C_MAIN)
 	_prompt =_label(24, C_ACCENT, HORIZONTAL_ALIGNMENT_CENTER)
 	for i in player.weapons.data.size():
@@ -132,6 +134,7 @@ func _layout() -> void:
 	# 手電筒狀態：放在武器名稱上方（觸控時由「燈」按鈕顯示）
 	_torch.position = _wname.position + Vector2(0, -26)
 	_torch.size = Vector2(360, 24)
+	_sil.size = Vector2(360, 24)
 	for i in _slots.size():
 		_slots[i].visible = not touch_mode
 		_slots[i].position = Vector2(w - 210, h * 0.5 - 86 + i * 32)
@@ -167,6 +170,11 @@ func _process(delta: float) -> void:
 	_torch.visible = not touch_mode and ws.has_torch()
 	_torch.text = "手電筒　%s　[F]" % ("開" if ws.light_on else "關")
 	_torch.add_theme_color_override("font_color", C_ACCENT if ws.light_on else C_DIM)
+	# 消音管狀態：排在手電筒上面（這把槍沒有手電筒就補上它的位置）
+	_sil.visible = not touch_mode and ws.has_silencer()
+	_sil.text = "消音管　%s　[X]" % ("裝上" if ws.is_silenced() else "卸下")
+	_sil.add_theme_color_override("font_color", C_ACCENT if ws.is_silenced() else C_DIM)
+	_sil.position = _wname.position + Vector2(0, -52 if _torch.visible else -26)
 	# 武器列只列出已擁有的武器；子彈打光的槍變暗
 	var row := 0
 	for i in _slots.size():
@@ -541,13 +549,19 @@ func show_start() -> void:
 		lines += "射擊鍵可按住拖曳壓槍　　下方按鈕：切換武器　　狙擊槍請按「開鏡」再射擊\n"
 		lines += "「繃帶」包紮回復生命　　摸到敵人背後會出現「處決」按鈕　　「燈」開關手電筒\n"
 		lines += "「投擲」朝準星方向丟出投擲物　　「換」切換手榴彈／閃光彈／煙霧彈\n"
+		if _any_silencer():
+			lines += "「消音」裝卸消音管：裝上後槍聲傳不遠，不容易被發現\n"
 	else:
 		lines += "WASD 移動　　滑鼠 瞄準　　左鍵 射擊　　右鍵 狙擊鏡　　R 換彈\n"
 		lines += "1–5／滾輪 切換武器（5 小刀）　　空白鍵 跳躍　　Ctrl 蹲下　　Shift 靜步\n"
 		lines += "Q 繃帶（包紮 2.5 秒，生命 +%d）　　E 從背後處決　　F 手電筒　　Esc 暫停\n" % Player.BANDAGE_HEAL
 		lines += "G 丟投擲物　　T 切換手榴彈／閃光彈／煙霧彈（這一場帶了 %d 個）\n" % player.grenade_total()
+		if _any_silencer():
+			lines += "X 裝卸消音管（步槍、手槍）：裝上後槍聲傳不遠，不容易被發現\n"
 	lines += "\n跑步聲和槍聲會引來敵人；靜步或蹲著走才不會被聽見。\n"
-	lines += "趁敵人還沒發現，摸到他背後就能處決。子彈打光只剩小刀。"
+	lines += "趁敵人還沒發現，摸到他背後就能處決。子彈打光只剩小刀。\n"
+	lines += "打傷手臂會讓敵人掉槍、打傷腿會讓他倒地不起，要等他用繃帶包紮才會恢復。\n"
+	lines += "屍體會留在原地：巡邏的守軍看到會過來搜索。"
 	if player.night:
 		lines += "\n\n【夜戰】黑暗中敵人看不遠，但開手電筒、開槍或站在燈下都會暴露你的位置。\n"
 		lines += "有些守軍打著手電筒巡邏：被光束掃到就等於被看見。"
@@ -561,6 +575,13 @@ func show_start() -> void:
 	_clear_buttons()
 	_button("開始戰鬥", game.start_game)
 	_menu.visible = true
+
+
+func _any_silencer() -> bool:
+	for has in player.weapons.silencers:
+		if has:
+			return true
+	return false
 
 
 func _any_torch() -> bool:

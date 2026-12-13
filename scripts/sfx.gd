@@ -18,6 +18,9 @@ func _ready() -> void:
 	_streams["rifle"] = _shot(0.3, 19.0, 150.0, 0.42, 1.0)
 	_streams["sniper"] = _shot(0.8, 6.5, 95.0, 0.2, 1.0)
 	_streams["shotgun"] = _shot(0.6, 9.0, 75.0, 0.28, 0.8)
+	# 裝了消音管的槍聲
+	_streams["pistol_sil"] = _suppressed(0.16, 34.0, 0.2, 150.0)
+	_streams["rifle_sil"] = _suppressed(0.2, 27.0, 0.16, 120.0)
 	_streams["click"] = _click(0.045, 2600.0, 0.5)
 	_streams["mag_out"] = _click(0.09, 900.0, 0.8)
 	_streams["mag_in"] = _click(0.11, 1300.0, 1.0)
@@ -143,6 +146,31 @@ func _shot(dur: float, decay: float, thump: float, lp: float, crack: float) -> A
 		s += sin(phase) * exp(-t * decay * 0.9) * 0.9
 		s = tanh(s * 1.4)
 		data.encode_s16(i * 2, int(s * 30000.0))
+	return _wav(data)
+
+
+## 裝了消音管的槍聲：悶悶的「噗」一聲，加上槍機作動的金屬聲
+func _suppressed(dur: float, decay: float, lp: float, thump: float) -> AudioStreamWAV:
+	var n := int(dur * RATE)
+	var data := PackedByteArray()
+	data.resize(n * 2)
+	var lp1 := 0.0
+	var lp2 := 0.0
+	var phase := 0.0
+	for i in n:
+		var t := float(i) / RATE
+		var noise := _rng.randf_range(-1.0, 1.0)
+		# 兩段低通，把尖銳的爆音濾掉
+		lp1 += (noise - lp1) * lp
+		lp2 += (lp1 - lp2) * lp
+		var s := lp2 * exp(-t * decay) * 6.0
+		phase += TAU * (thump * exp(-t * 20.0) + 40.0) / RATE
+		s += sin(phase) * exp(-t * decay * 1.2) * 0.45
+		if t > 0.014:
+			var tm := t - 0.014
+			s += (noise * 0.3 + sin(TAU * 2300.0 * tm) * 0.25) * exp(-tm * 85.0) * 0.45
+		s = tanh(s * 1.2)
+		data.encode_s16(i * 2, int(s * 19000.0))
 	return _wav(data)
 
 

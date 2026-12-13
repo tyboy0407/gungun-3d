@@ -31,6 +31,8 @@ var raid_count := 0
 var raid_started := false
 var _raid_at := 0.0
 var _raider_n := 0
+## 上一次提示「守軍發現了屍體」的時間（免得一直洗版）
+var _corpse_note := -99.0
 
 var _force_touch := false
 var _autotest_dir := ""
@@ -80,6 +82,7 @@ func _ready() -> void:
 	# 這一場帶的投擲物
 	Grenade.reset()
 	Enemy.grenade_cd = randf_range(8.0, 14.0)
+	Enemy.corpses.clear()
 	var carried: Dictionary = cfg.get("grenades", {})
 	for k in Grenade.ORDER:
 		player.grenades[k] = int(carried.get(k, 0))
@@ -148,7 +151,7 @@ func _spawn_enemies() -> void:
 		world.add_child(e)
 		e.global_position = pos
 		e.rotation.y = deg_to_rad(float(s["yaw"]))
-		e.died.connect(_on_enemy_died)
+		_wire(e)
 		enemies_total += 1
 	enemies_alive = enemies_total
 
@@ -260,7 +263,14 @@ func spawn_raider(kind: String, start: Vector3, ground_y: float) -> void:
 	var to := player.global_position - start
 	e.rotation.y = atan2(-to.x, -to.z)
 	e.start_rappel(ground_y)
+	_wire(e)
+
+
+## 接上敵人的事件：死亡、手腳被打廢、發現屍體
+func _wire(e: Enemy) -> void:
 	e.died.connect(_on_enemy_died)
+	e.crippled.connect(_on_enemy_crippled)
+	e.found_corpse.connect(_on_found_corpse)
 
 
 func _build_ui() -> void:
@@ -432,6 +442,23 @@ func _on_enemy_died(enemy: Enemy, headshot: bool) -> void:
 		_drop("food", enemy.global_position)
 	if enemies_alive <= 0 and state == GS.PLAYING:
 		_finish(true)
+
+
+## 部位破壞：打廢敵人的手或腳
+func _on_enemy_crippled(enemy: Enemy, part: String) -> void:
+	if part == "arms":
+		hud.add_feed("打落武器  %s" % enemy.label, Hud.C_ACCENT)
+	else:
+		hud.add_feed("打傷腿部  %s" % enemy.label, Hud.C_ACCENT)
+
+
+## 巡邏的守軍看到了屍體：提示玩家有人過來搜索了
+func _on_found_corpse(_enemy: Enemy, _corpse: Enemy) -> void:
+	if state != GS.PLAYING or elapsed - _corpse_note < 4.0:
+		return
+	_corpse_note = elapsed
+	hud.notify("守軍發現了屍體，正在附近搜索", 2.6)
+	Sfx.play("beep", -8.0, 0.7)
 
 
 func _drop(kind: String, pos: Vector3) -> void:

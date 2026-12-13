@@ -40,6 +40,7 @@ func _layout() -> void:
 		{"id": "bandage", "pos": Vector2(w - 400, h - 180), "r": 40.0, "label": "繃帶"},
 		{"id": "exec", "pos": Vector2(w - 215, h - 340), "r": 48.0, "label": "處決"},
 		{"id": "light", "pos": Vector2(w - 68, h - 412), "r": 34.0, "label": "燈"},
+		{"id": "sil", "pos": Vector2(w - 150, h - 434), "r": 34.0, "label": "消音"},
 		{"id": "nade", "pos": Vector2(w - 410, h - 285), "r": 40.0, "label": "投擲"},
 		{"id": "nade_next", "pos": Vector2(w - 498, h - 238), "r": 30.0, "label": "換"},
 	]
@@ -107,6 +108,9 @@ func _usable(id: String) -> bool:
 	if id == "light":
 		# 目前拿的槍有裝手電筒才出現
 		return player.weapons.has_torch()
+	if id == "sil":
+		# 目前拿的槍有消音管才出現
+		return player.weapons.has_silencer()
 	if id == "nade":
 		return player.grenade_total() > 0
 	if id == "nade_next":
@@ -175,6 +179,8 @@ func _button_down(id: String) -> void:
 			player.try_execute()
 		"light":
 			player.weapons.toggle_light()
+		"sil":
+			player.weapons.toggle_silencer()
 		"nade":
 			player.throw_grenade()
 		"nade_next":
@@ -255,6 +261,8 @@ func _draw() -> void:
 			on = ws.scoped
 		elif id == "light":
 			on = ws.light_on
+		elif id == "sil":
+			on = ws.is_silenced()
 		var fill := Color(1, 1, 1, 0.3) if on else Color(0, 0, 0, 0.28)
 		if id == "fire":
 			fill = Color(1.0, 0.45, 0.2, 0.5) if on else Color(0.9, 0.3, 0.15, 0.28)

@@ -10,7 +10,7 @@ extends Node
 ##   升級效果與價格                  → UPGRADES / UPGRADE_COST
 ##   食物                            → FOODS
 ##   繃帶、敵人掉落機率              → BANDAGE_* / DROP_*
-##   治療、手電筒的價格              → HEAL_PRICE / LIGHT_PRICE
+##   治療、手電筒、消音管的價格      → HEAL_PRICE / LIGHT_PRICE / SILENCER_PRICE
 ##   投擲物的價格與攜帶上限          → GRENADE_PRICES / GRENADE_MAX（威力在 grenade.gd 的 KINDS）
 ##   直升機突襲的機率與人數          → RAID_CHANCE / RAID_MIN / RAID_MAX
 ##   飢餓的懲罰                      → hunger_info()
@@ -39,6 +39,10 @@ const MAX_HP := 100
 const HEAL_PRICE := 1.2
 ## 手電筒：每把槍各買一個，裝上後在戰場按 F 開關
 const LIGHT_PRICE := 80
+## 消音管：只有 SILENCER_GUNS 裡的槍能裝，每把各買一支，戰場上按 X 裝卸。
+## 裝上後槍聲傳不遠（倍率在 WeaponSystem.SILENCED_NOISE），傷害不變。
+const SILENCER_PRICE := 140
+const SILENCER_GUNS: Array[String] = ["pistol", "rifle"]
 ## 投擲物：三種加起來最多帶 GRENADE_MAX 個，在補給站補充。退回可以拿回一半的錢。
 const GRENADE_MAX := 3
 const GRENADE_PRICES := {"frag": 35, "flash": 25, "smoke": 20}
@@ -207,6 +211,8 @@ var hp := MAX_HP
 var clock := 0
 ## 裝了手電筒的槍：{槍的 id: true}
 var lights: Dictionary = {}
+## 裝了消音管的槍：{槍的 id: true}
+var silencers: Dictionary = {}
 ## 身上的投擲物 {"frag": 數量, "flash": 數量, "smoke": 數量}，加起來最多 GRENADE_MAX
 var grenades: Dictionary = {}
 var food_bought := 0
@@ -293,6 +299,20 @@ func has_light(weapon_id: String) -> bool:
 	if not in_battle():
 		return true
 	return bool(lights.get(weapon_id, false))
+
+
+## 這把槍能不能裝消音管
+func can_silence(weapon_id: String) -> bool:
+	return SILENCER_GUNS.has(weapon_id)
+
+
+## 這把槍有沒有消音管（測試用的靶場關卡，能裝的槍都有）
+func has_silencer(weapon_id: String) -> bool:
+	if not can_silence(weapon_id):
+		return false
+	if not in_battle():
+		return true
+	return bool(silencers.get(weapon_id, false))
 
 
 func grenade_count(kind: String) -> int:
@@ -432,6 +452,7 @@ func new_run() -> void:
 	hp = MAX_HP
 	clock = 0
 	lights = {}
+	silencers = {}
 	grenades = {}
 	food_bought = 0
 	kills_total = 0
@@ -567,6 +588,7 @@ func die() -> Dictionary:
 	ammo = {}
 	upgrades = {}
 	lights = {}
+	silencers = {}
 	grenades = {}
 	bandages = 0
 	hp = MAX_HP
@@ -703,6 +725,17 @@ func buy_light(weapon_id: String) -> bool:
 	return true
 
 
+## 替一把已經擁有的槍（步槍或手槍）裝上消音管
+func buy_silencer(weapon_id: String) -> bool:
+	if not can_silence(weapon_id) or not owns(weapon_id) or bool(silencers.get(weapon_id, false)) \
+			or gold < SILENCER_PRICE:
+		return false
+	gold -= SILENCER_PRICE
+	silencers[weapon_id] = true
+	_after_purchase()
+	return true
+
+
 func _weapon(weapon_id: String) -> WeaponData:
 	for d in weapon_list():
 		if d.id == weapon_id:
@@ -734,6 +767,7 @@ func save() -> void:
 	cfg.set_value("run", "hp", hp)
 	cfg.set_value("run", "clock", clock)
 	cfg.set_value("run", "lights", lights)
+	cfg.set_value("run", "silencers", silencers)
 	cfg.set_value("run", "grenades", grenades)
 	cfg.set_value("run", "food_bought", food_bought)
 	cfg.set_value("run", "kills_total", kills_total)
@@ -766,6 +800,8 @@ func load_save() -> void:
 	clock = maxi(int(cfg.get_value("run", "clock", 0)), 0)
 	var l: Variant = cfg.get_value("run", "lights", {})
 	lights = l if l is Dictionary else {}
+	var sl: Variant = cfg.get_value("run", "silencers", {})
+	silencers = sl if sl is Dictionary else {}
 	# 投擲物：只認得的種類才留下，總數不超過上限
 	grenades = {}
 	var g: Variant = cfg.get_value("run", "grenades", {})

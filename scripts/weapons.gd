@@ -10,6 +10,8 @@ enum St { READY, SWITCH_OUT, SWITCH_IN, RELOAD }
 
 ## 槍模縮小後貼近鏡頭擺放，視覺大小不變，但不會穿進牆裡
 const VM_SCALE := 0.25
+## 裝了消音管後，槍聲能被聽見的距離剩下幾成（步槍 34 公尺 → 約 7.5 公尺）
+const SILENCED_NOISE := 0.22
 
 var player: Player
 var data: Array[WeaponData] = []
@@ -26,6 +28,9 @@ var active := true
 ## 手電筒：lights[i] 代表第 i 把槍有沒有裝；light_on 是玩家想不想開燈
 var lights: Array[bool] = []
 var light_on := false
+## 消音管：silencers[i] 代表第 i 把槍有沒有（軍械庫購買）；silenced[i] 是現在有沒有裝在槍口上
+var silencers: Array[bool] = []
+var silenced: Array[bool] = []
 var shots_total := 0
 var hits_total := 0
 
@@ -79,6 +84,9 @@ var _ra_slide := 0.0
 var _action_kick := 0.0
 ## 丟投擲物時槍暫時壓低的動畫時間；-1 代表沒有在丟
 var _throw_t := -1.0
+## 裝卸消音管的動作時間；-1 代表沒有在裝卸。動作做到一半才真的裝上／卸下。
+var _sil_t := -1.0
+var _sil_done := false
 
 
 func _ready() -> void:
@@ -112,6 +120,13 @@ func _ready() -> void:
 		var lit := has and not d.melee and Campaign.has_light(d.id)
 		lights.append(lit)
 		_lenses.append(GunBuilder.add_torch(m, d.id, true) if lit else null)
+		# 消音管也是每把槍各自加裝；戰役裡買了就預設裝著（靶場測試預設卸下）
+		var sil := has and not d.melee and Campaign.has_silencer(d.id)
+		silencers.append(sil)
+		silenced.append(sil and Campaign.in_battle())
+		if sil:
+			GunBuilder.add_silencer(m, d.id, true)
+			GunBuilder.set_silencer(m, silenced[silenced.size() - 1])
 
 	_flash = MeshInstance3D.new()
 	var q := QuadMesh.new()
@@ -191,6 +206,39 @@ func toggle_light() -> void:
 	Sfx.play("click", -9.0, 1.5 if light_on else 1.2)
 
 
+## 目前拿的槍有沒有消音管可以裝
+func has_silencer() -> bool:
+	return silencers[current]
+
+
+## 目前拿的槍是不是裝著消音管
+func is_silenced() -> bool:
+	return silencers[current] and silenced[current]
+
+
+## 裝上或卸下消音管：槍壓低轉一下，期間不能開槍
+func toggle_silencer() -> void:
+	if not silencers[current] or state != St.READY or _sil_t >= 0.0 or not _can_input():
+		return
+	_sil_t = 0.0
+	_sil_done = false
+	lock_fire(0.7)
+	Sfx.play("click", -8.0, 0.8)
+
+
+func _update_silencer(delta: float) -> void:
+	if _sil_t < 0.0:
+		return
+	_sil_t += delta
+	if not _sil_done and _sil_t >= 0.32:
+		_sil_done = true
+		silenced[current] = not silenced[current]
+		GunBuilder.set_silencer(_models[current], silenced[current])
+		Sfx.play("mag_in", -7.0, 1.5 if silenced[current] else 1.25)
+	if _sil_t >= 0.65:
+		_sil_t = -1.0
+
+
 func _update_torch() -> void:
 	var on := torch_on()
 	_torch.visible = on
@@ -231,6 +279,7 @@ func interrupt() -> void:
 	_set_scope(false)
 	_want_rescope = false
 	_buffer = 0.0
+	_sil_t = -1.0
 	if state == St.SWITCH_OUT:
 		current = _pending
 		for m in _models:
@@ -262,6 +311,8 @@ func _unhandled_input(event: InputEvent) -> void:
 			return
 	if event.is_action_pressed("flashlight"):
 		toggle_light()
+	elif event.is_action_pressed("silencer"):
+		toggle_silencer()
 	elif event.is_action_pressed("weapon_next"):
 		_cycle(1)
 	elif event.is_action_pressed("weapon_prev"):
@@ -314,6 +365,7 @@ func _begin_draw() -> void:
 	_ra_reach = 0.0
 	_ra_slide = 0.0
 	_action_kick = 0.0
+	_sil_t = -1.0
 	Sfx.play("draw", -8.0)
 	weapon_changed.emit(current)
 
@@ -399,6 +451,7 @@ func _process(delta: float) -> void:
 	if _can_input():
 		_handle_input(d)
 	_update_state(delta, d)
+	_update_silencer(delta)
 	_update_scope(delta, d)
 	_update_viewmodel(delta, d)
 	_update_torch()
@@ -544,8 +597,13 @@ func _fire(d: WeaponData) -> void:
 	_kick_z += d.kick_z
 	_kick_r += d.kick_rot
 	_action_kick = 1.0
-	_show_flash()
-	Sfx.play(d.sound, d.volume - 2.0, randf_range(0.96, 1.04))
+	# 消音管：槍聲變小、幾乎沒有火光，遠處的敵人聽不到
+	var quiet := is_silenced()
+	_show_flash(quiet)
+	if quiet:
+		Sfx.play(d.sound + "_sil", d.volume - 3.0, randf_range(0.95, 1.05))
+	else:
+		Sfx.play(d.sound, d.volume - 2.0, randf_range(0.96, 1.04))
 	if d.cycle != "":
 		_cycle_t = 0.0
 		_cycle_snd = false
@@ -554,9 +612,11 @@ func _fire(d: WeaponData) -> void:
 		_set_scope(false)
 		_want_rescope = mags[current] > 0
 	fired.emit()
-	# 槍口的火光在夜裡會暴露位置
-	player.reveal(1.2)
-	get_tree().call_group("enemies", "hear_noise", player.global_position, d.noise_radius)
+	# 槍口的火光在夜裡會暴露位置（裝了消音管就看不到火光）
+	if not quiet:
+		player.reveal(1.2)
+	get_tree().call_group("enemies", "hear_noise", player.global_position,
+		d.noise_radius * (SILENCED_NOISE if quiet else 1.0))
 
 
 ## 小刀揮擊：沒有聲音、不會驚動敵人。從背後或趁敵人還沒發現時一刀斃命。
@@ -590,7 +650,7 @@ func _melee(d: WeaponData) -> void:
 		var dmg := d.damage
 		if part == "head":
 			dmg *= d.head_mult
-		elif part == "legs":
+		elif part == "legs" or part == "arms":
 			dmg *= d.leg_mult
 		if enemy.is_unaware() or enemy.is_behind(player.global_position):
 			dmg *= d.backstab_mult
@@ -639,7 +699,7 @@ func _cast(origin: Vector3, dir: Vector3, d: WeaponData, muzzle: Vector3) -> int
 			if part == "head":
 				dmg *= d.head_mult
 				flags |= 2
-			elif part == "legs":
+			elif part == "legs" or part == "arms":
 				dmg *= d.leg_mult
 			flags |= 1
 			Fx.blood(end, -dir)
@@ -664,8 +724,8 @@ func _muzzle_pos(aim: Basis, origin: Vector3) -> Vector3:
 	return mk.global_position
 
 
-func _show_flash() -> void:
-	_light.light_energy = 2.2
+func _show_flash(quiet := false) -> void:
+	_light.light_energy = 0.3 if quiet else 2.2
 	if scoped:
 		return
 	var mk: Node3D = _models[current].get_node("Muzzle")
@@ -674,6 +734,8 @@ func _show_flash() -> void:
 	var s := randf_range(0.75, 1.2)
 	if data[current].pellets > 1 or data[current].scope_fov > 0.0:
 		s *= 1.5
+	if quiet:
+		s *= 0.3
 	_flash.scale = Vector3(s, s, s)
 	_flash.visible = true
 	_flash_t = 0.045
@@ -735,6 +797,8 @@ func _update_viewmodel(delta: float, d: WeaponData) -> void:
 		lower_target = maxf(lower_target, 0.75 if _throw_t < 0.32 else 0.0)
 		if _throw_t > 0.5:
 			_throw_t = -1.0
+	if _sil_t >= 0.0 and _sil_t < 0.45:
+		lower_target = maxf(lower_target, 0.7)
 	_lower = lerpf(_lower, lower_target, 1.0 - exp(-13.0 * delta))
 
 	# 換彈動作：依進度取出這一刻的目標姿勢（槍身、左手、彈匣、槍栓、滑套）

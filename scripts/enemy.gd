@@ -3,9 +3,15 @@ extends CharacterBody3D
 ## 敵人 AI：巡邏 → 察覺（看到／聽到腳步聲或槍聲／被打）→ 交戰 → 死亡。
 ## 交戰時不會直接衝到玩家面前：會先找掩體，躲在後面，再探頭（或站起來）射擊；
 ## 找不到掩體才在空地上保持距離對射。帶著繃帶的敵人生命過低時會躲起來包紮。
-## 碰撞層：3 = enemy（身體）、4 = hitbox（頭／身體／腿的受擊判定區）。
+## 部位破壞：手被打傷會掉槍、不能射擊；腳被打傷會跌坐在地上、不能移動。兩者都要用繃帶包紮才會恢復。
+## 死掉的敵人不會消失：屍體留在場上，巡邏的同伴看到會警戒並過去搜索。
+## 碰撞層：3 = enemy（身體）、4 = hitbox（頭／身體／腿／手臂的受擊判定區）。
 
 signal died(enemy: Enemy, headshot: bool)
+## 手（part = "arms"）或腳（"legs"）被打廢了
+signal crippled(enemy: Enemy, part: String)
+## 巡邏時看到了同伴的屍體
+signal found_corpse(enemy: Enemy, corpse: Enemy)
 
 enum St { PATROL, ALERT, COMBAT, DEAD }
 ## 交戰中的行為：OPEN 空地對射、TO_COVER 跑向掩體、HIDE 躲在掩體後、PEEK 探頭射擊、HEAL 包紮
@@ -42,6 +48,20 @@ const GRENADE_CD_MAX := 17.0
 const RAPPEL_SPEED := 5.5
 ## 離玩家超過這個距離、還在巡邏的敵人，每三個物理幀才更新一次（大型地圖省效能）
 const FAR_DIST := 55.0
+## 部位破壞：手／腳累積受到這麼多傷害就會廢掉（會再乘上難度的血量倍率）。
+## 以步槍來說大約是兩槍；狙擊槍一槍。想讓它更容易或更難發生就改這兩個數字。
+const ARM_BREAK := 30.0
+const LEG_BREAK := 40.0
+## 腳廢了跌坐在地上時，身體降低的高度
+const DOWN_DROP := 0.72
+## 屍體：巡邏中的敵人在這個距離內看到屍體會警戒；夜裡沒被照亮的屍體只看得到 CORPSE_NIGHT 倍的距離
+const CORPSE_SIGHT := 18.0
+const CORPSE_NIGHT := 0.4
+## 手臂平常端槍的角度（弧度）
+const ARM_R_REST := Vector3(-0.663, 0.384, 0.0)
+const ARM_L_REST := Vector3(-0.384, -0.663, 0.0)
+const C_BLOOD := Color(0.42, 0.04, 0.04)
+const C_BANDAGE := Color(0.9, 0.88, 0.8)
 
 ## 各兵種的數值。想調難度改這裡：dmg 傷害、sigma 瞄準誤差（度，越大越不準）、react 反應時間。
 const KINDS := {
@@ -71,6 +91,9 @@ const KINDS := {
 static var _mat_cache: Dictionary = {}
 ## 所有敵人共用：距離下一顆手榴彈還要多久（由 Game 每幀遞減，免得手榴彈滿天飛）
 static var grenade_cd := 0.0
+## 場上所有的屍體（Game 在每場戰鬥開始時清空）
+static var corpses: Array[Enemy] = []
+static var _pool_mat: StandardMaterial3D
 
 var kind := "rifle"
 var stationary := false
@@ -93,13 +116,27 @@ var night := false
 var torch := false
 ## 身上的手榴彈數量（由 Game 在生成時決定，只有少數步槍兵有）
 var grenades := 0
+## 部位破壞：手廢了（槍掉了、不能射擊）、腳廢了（跌坐在地上、不能移動）
+var arm_broken := false
+var leg_broken := false
+## 屍體躺著的位置（倒下後身體的中心，給同伴「看到屍體」用）
+var corpse_pos := Vector3.ZERO
+## 倒下的方式："back" 仰倒、"front" 趴倒、"left"／"right" 側倒、"heap" 原地癱倒
+var death_pose := ""
 
 var _cfg: Dictionary = {}
 var _nav: NavigationAgent3D
 var _model: Node3D
+## 骨架：腰（上半身）、頭、肩（兩隻手和槍）、大腿、膝蓋。平常只用到腿和肩，死亡動作會用到全部。
+var _torso: Node3D
+var _head: Node3D
 var _upper: Node3D
+var _arm_l: Node3D
+var _arm_r: Node3D
 var _leg_l: Node3D
 var _leg_r: Node3D
+var _knee_l: Node3D
+var _knee_r: Node3D
 var _gun: Node3D
 var _muzzle: Node3D
 var _laser: MeshInstance3D
@@ -167,6 +204,21 @@ var _rappel := false
 var _rappel_y := 0.0
 var _far_skip := 0
 var _far_dt := 0.0
+## 部位破壞：手、腳各自累積的傷害
+var _arm_dmg := 0.0
+var _leg_dmg := 0.0
+var _wound_arm: MeshInstance3D
+var _wound_leg: MeshInstance3D
+## 槍掉在地上（手廢了或死了）、掉在哪裡、去撿槍花了多久
+var _gun_dropped := false
+var _gun_pos := Vector3.ZERO
+var _gun_tw: Tween
+var _fetch_t := 0.0
+## 跌坐在地上的程度 0~1
+var _down_k := 0.0
+## 已經知道的屍體（同一具屍體只會驚動同一個人一次）
+var _known_corpses: Dictionary = {}
+var _corpse_tick := 0
 
 
 func setup(p_kind: String, p_stationary: bool, points: Array[Vector3]) -> void:
@@ -253,30 +305,45 @@ func _build_model() -> void:
 	_model.name = "Model"
 	add_child(_model)
 
+	# 腿：大腿接在髖關節上，小腿和靴子接在膝蓋上
 	_leg_l = _pivot(_model, Vector3(-0.11, 0.86, 0))
-	_part(_leg_l, Vector3(0.17, 0.78, 0.2), Vector3(0, -0.39, 0), pants)
-	_part(_leg_l, Vector3(0.18, 0.12, 0.29), Vector3(0, -0.8, -0.04), boot)
+	_part(_leg_l, Vector3(0.17, 0.4, 0.2), Vector3(0, -0.195, 0), pants)
+	_knee_l = _pivot(_leg_l, Vector3(0, -0.39, 0))
+	_part(_knee_l, Vector3(0.165, 0.4, 0.195), Vector3(0, -0.195, 0), pants)
+	_part(_knee_l, Vector3(0.18, 0.12, 0.29), Vector3(0, -0.41, -0.04), boot)
 	_leg_r = _pivot(_model, Vector3(0.11, 0.86, 0))
-	_part(_leg_r, Vector3(0.17, 0.78, 0.2), Vector3(0, -0.39, 0), pants)
-	_part(_leg_r, Vector3(0.18, 0.12, 0.29), Vector3(0, -0.8, -0.04), boot)
+	_part(_leg_r, Vector3(0.17, 0.4, 0.2), Vector3(0, -0.195, 0), pants)
+	_knee_r = _pivot(_leg_r, Vector3(0, -0.39, 0))
+	_part(_knee_r, Vector3(0.165, 0.4, 0.195), Vector3(0, -0.195, 0), pants)
+	_part(_knee_r, Vector3(0.18, 0.12, 0.29), Vector3(0, -0.41, -0.04), boot)
 
-	_part(_model, Vector3(0.44, 0.6, 0.25), Vector3(0, 1.17, 0), uniform)          # 軀幹
-	_part(_model, Vector3(0.47, 0.42, 0.3), Vector3(0, 1.23, 0), vest)             # 戰術背心
-	_part(_model, Vector3(0.32, 0.13, 0.07), Vector3(0, 1.1, -0.18), vest.darkened(0.25))  # 彈匣袋
-	_part(_model, Vector3(0.3, 0.3, 0.12), Vector3(0, 1.22, 0.2), vest.darkened(0.15))     # 背包
-	_part(_model, Vector3(0.14, 0.1, 0.14), Vector3(0, 1.5, 0), skin)              # 脖子
-	_part(_model, Vector3(0.2, 0.23, 0.21), Vector3(0, 1.63, 0), skin)             # 頭
-	_part(_model, Vector3(0.25, 0.13, 0.27), Vector3(0, 1.745, 0.005), vest)       # 頭盔
+	# 上半身：以腰為軸（座標都是相對於腰，腰在 y = 0.86）
+	_torso = _pivot(_model, Vector3(0, 0.86, 0))
+	_part(_torso, Vector3(0.44, 0.6, 0.25), Vector3(0, 0.31, 0), uniform)          # 軀幹
+	_part(_torso, Vector3(0.47, 0.42, 0.3), Vector3(0, 0.37, 0), vest)             # 戰術背心
+	_part(_torso, Vector3(0.32, 0.13, 0.07), Vector3(0, 0.24, -0.18), vest.darkened(0.25))  # 彈匣袋
+	_part(_torso, Vector3(0.3, 0.3, 0.12), Vector3(0, 0.36, 0.2), vest.darkened(0.15))     # 背包
+	_part(_torso, Vector3(0.14, 0.1, 0.14), Vector3(0, 0.64, 0), skin)             # 脖子
+	_head = _pivot(_torso, Vector3(0, 0.69, 0))
+	_part(_head, Vector3(0.2, 0.23, 0.21), Vector3(0, 0.08, 0), skin)              # 頭
+	_part(_head, Vector3(0.25, 0.13, 0.27), Vector3(0, 0.195, 0.005), vest)        # 頭盔
 	if kind != "shotgun":
-		_part(_model, Vector3(0.21, 0.05, 0.03), Vector3(0, 1.66, -0.115), Color(0.05, 0.05, 0.06))  # 護目鏡
+		_part(_head, Vector3(0.21, 0.05, 0.03), Vector3(0, 0.11, -0.115), Color(0.05, 0.05, 0.06))  # 護目鏡
 
-	_upper = _pivot(_model, Vector3(0, 1.36, 0))
-	var arm_r := _pivot(_upper, Vector3(0.26, 0, 0))
-	arm_r.rotation = Vector3(deg_to_rad(-38.0), deg_to_rad(22.0), 0.0)
-	_part(arm_r, Vector3(0.11, 0.11, 0.5), Vector3(0, 0, -0.22), uniform)
-	var arm_l := _pivot(_upper, Vector3(-0.26, 0, 0))
-	arm_l.rotation = Vector3(deg_to_rad(-22.0), deg_to_rad(-38.0), 0.0)
-	_part(arm_l, Vector3(0.11, 0.11, 0.62), Vector3(0, 0, -0.28), uniform)
+	_upper = _pivot(_torso, Vector3(0, 0.5, 0))
+	_arm_r = _pivot(_upper, Vector3(0.26, 0, 0))
+	_arm_r.rotation = ARM_R_REST
+	_part(_arm_r, Vector3(0.11, 0.11, 0.5), Vector3(0, 0, -0.22), uniform)
+	_arm_l = _pivot(_upper, Vector3(-0.26, 0, 0))
+	_arm_l.rotation = ARM_L_REST
+	_part(_arm_l, Vector3(0.11, 0.11, 0.62), Vector3(0, 0, -0.28), uniform)
+	var arm_l := _arm_l
+
+	# 傷口：手或腳被打廢時出現的血跡，包紮後換成繃帶（一直留著）
+	_wound_arm = _part(_arm_r, Vector3(0.125, 0.125, 0.15), Vector3(0, 0, -0.24), C_BLOOD)
+	_wound_arm.visible = false
+	_wound_leg = _part(_leg_r, Vector3(0.185, 0.14, 0.215), Vector3(0, -0.24, 0), C_BLOOD)
+	_wound_leg.visible = false
 
 	var gun_id: String = _cfg["gun"]
 	_gun = GunBuilder.build(gun_id, false)
@@ -333,9 +400,16 @@ func _build_hitboxes() -> void:
 	var legs := BoxShape3D.new()
 	legs.size = Vector3(0.42, 0.86, 0.28)
 	_hitbox(legs, Vector3(0, 0.43, 0), "legs")
+	# 手臂：判定區掛在手臂上，跟著舉槍、蹲下、垂手的動作一起動
+	var arm_r := BoxShape3D.new()
+	arm_r.size = Vector3(0.19, 0.19, 0.52)
+	_hitbox(arm_r, Vector3(0, 0, -0.22), "arms", _arm_r)
+	var arm_l := BoxShape3D.new()
+	arm_l.size = Vector3(0.19, 0.19, 0.64)
+	_hitbox(arm_l, Vector3(0, 0, -0.28), "arms", _arm_l)
 
 
-func _hitbox(shape: Shape3D, pos: Vector3, part: String) -> void:
+func _hitbox(shape: Shape3D, pos: Vector3, part: String, parent: Node3D = null) -> void:
 	var a := Area3D.new()
 	a.collision_layer = 8
 	a.collision_mask = 0
@@ -347,7 +421,10 @@ func _hitbox(shape: Shape3D, pos: Vector3, part: String) -> void:
 	cs.shape = shape
 	a.add_child(cs)
 	a.position = pos
-	add_child(a)
+	if parent != null:
+		parent.add_child(a)
+	else:
+		add_child(a)
 	_hitboxes.append(a)
 	_hitbox_y.append(pos.y)
 
@@ -441,7 +518,8 @@ func hear_step(pos: Vector3, radius: float) -> void:
 
 
 func alert_to(pos: Vector3) -> void:
-	if state == St.DEAD or state == St.COMBAT or _held:
+	# 沒有槍的人不會跑去查看動靜
+	if state == St.DEAD or state == St.COMBAT or _held or arm_broken:
 		return
 	state = St.ALERT
 	_invest = pos
@@ -449,7 +527,27 @@ func alert_to(pos: Vector3) -> void:
 	_repath = 0.0
 
 
-## 被打中（子彈或小刀）。回傳 true 代表這一下擊殺。
+## 手上有沒有槍可以開（手沒廢、槍也沒掉在地上）
+func armed() -> bool:
+	return not arm_broken and not _gun_dropped
+
+
+## 能不能走動
+func mobile() -> bool:
+	return not leg_broken
+
+
+## 脖子離腳底的高度（蹲下或跌坐時會變低；處決時鏡頭對準這裡）
+func neck_y() -> float:
+	return 1.42 - _drop()
+
+
+## 蹲下／跌坐讓身體降低了多少
+func _drop() -> float:
+	return CROUCH_DROP * _crouch_k * (1.0 - _down_k) + DOWN_DROP * _down_k
+
+
+## 被打中（子彈、小刀或爆炸）。part 是打中的部位："head"／"body"／"legs"／"arms"。回傳 true 代表這一下擊殺。
 func take_hit(dmg: float, part: String, dir: Vector3, from_pos: Vector3, cause := "shot") -> bool:
 	if state == St.DEAD:
 		return false
@@ -460,6 +558,15 @@ func take_hit(dmg: float, part: String, dir: Vector3, from_pos: Vector3, cause :
 		death_cause = cause
 		_die(part == "head" and cause == "shot", dir)
 		return true
+	# 部位破壞：手或腳累積的傷害夠多就廢掉
+	if part == "arms":
+		_arm_dmg += dmg
+		if not arm_broken and _arm_dmg >= ARM_BREAK * hp_mult:
+			_break_arm()
+	elif part == "legs":
+		_leg_dmg += dmg
+		if not leg_broken and _leg_dmg >= LEG_BREAK * hp_mult:
+			_break_leg()
 	if _held:
 		return false
 	if state != St.COMBAT:
@@ -486,9 +593,106 @@ func execute_kill(dir: Vector3) -> void:
 		return
 	hp = 0.0
 	death_cause = "execute"
-	Fx.blood(global_position + Vector3(0, 1.45, 0), -dir)
+	Fx.blood(global_position + Vector3(0, neck_y() + 0.03, 0), -dir)
 	Sfx.play("stab", -3.0, 0.9)
 	_die(false, dir)
+
+
+# ---------------------------------------------------------------- 部位破壞
+
+## 手被打廢：槍掉在地上，不能再開槍，直到用繃帶包紮好、把槍撿回來
+func _break_arm() -> void:
+	arm_broken = true
+	_wound_arm.material_override = _mat(C_BLOOD)
+	_wound_arm.visible = true
+	_drop_gun()
+	_burst_left = 0
+	_set_laser(false, Vector3.ZERO)
+	if state == St.COMBAT and mode != Mode.HEAL:
+		mode = Mode.OPEN
+		_cover_ok = false
+		_cover_cd = 0.0
+	crippled.emit(self, "arms")
+
+
+## 腳被打廢：跌坐在地上動不了（還是可以開槍），直到用繃帶包紮好
+func _break_leg() -> void:
+	leg_broken = true
+	_wound_leg.material_override = _mat(C_BLOOD)
+	_wound_leg.visible = true
+	velocity.x = 0.0
+	velocity.z = 0.0
+	if state == St.COMBAT and mode != Mode.HEAL:
+		mode = Mode.OPEN
+		_cover_ok = false
+	Sfx.play_at("land", global_position + Vector3(0, 0.3, 0), 0.0, 0.8)
+	crippled.emit(self, "legs")
+
+
+## 包紮好了：手腳恢復功能，傷口換成繃帶。槍如果掉了還得自己去撿。
+func _mend() -> void:
+	if arm_broken:
+		arm_broken = false
+		_arm_dmg = 0.0
+		_fetch_t = 0.0
+		_wound_arm.material_override = _mat(C_BANDAGE)
+	if leg_broken:
+		leg_broken = false
+		_leg_dmg = 0.0
+		_wound_leg.material_override = _mat(C_BANDAGE)
+
+
+## 槍從手上掉到腳邊的地上（手被打廢，或是死了）
+func _drop_gun() -> void:
+	if _gun_dropped:
+		return
+	_gun_dropped = true
+	if _torch_light != null:
+		_torch_light.visible = false
+		GunBuilder.set_torch_lens(_torch_lens, false)
+	var world := get_parent() as Node3D
+	var xf := _gun.global_transform
+	_gun.get_parent().remove_child(_gun)
+	world.add_child(_gun)
+	_gun.global_transform = xf
+	# 落在身體前方一點；前面太近有牆的話就落在腳邊
+	var ground := _rappel_y if _rappel else global_position.y
+	var off := -global_basis.z * randf_range(0.35, 0.6) + global_basis.x * randf_range(-0.1, 0.4)
+	var chest := global_position + Vector3(0, 1.0, 0)
+	if _blocked(get_world_3d().direct_space_state, chest, chest + off * 1.5):
+		off *= 0.2
+	_gun_pos = Vector3(global_position.x + off.x, ground + 0.035, global_position.z + off.z)
+	var t := 0.36 + maxf(xf.origin.y - _gun_pos.y - 1.2, 0.0) * 0.06
+	if _gun_tw != null:
+		_gun_tw.kill()
+	_gun_tw = create_tween()
+	_gun_tw.set_parallel(true)
+	_gun_tw.tween_property(_gun, "global_position:x", _gun_pos.x, t)
+	_gun_tw.tween_property(_gun, "global_position:z", _gun_pos.z, t)
+	_gun_tw.tween_property(_gun, "global_position:y", _gun_pos.y, t).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+	var lie := Vector3(0.0, rotation.y + randf_range(-1.3, 1.3), PI * 0.5 * (1.0 if randf() < 0.5 else -1.0))
+	_gun_tw.tween_property(_gun, "global_rotation", lie, t)
+	_gun_tw.chain().tween_callback(Sfx.play_at.bind("bounce", _gun_pos, 0.0, 0.7))
+
+
+## 把掉在地上的槍撿回手上
+func _pick_up_gun() -> void:
+	if not _gun_dropped:
+		return
+	if _gun_tw != null:
+		_gun_tw.kill()
+	_gun.get_parent().remove_child(_gun)
+	_upper.add_child(_gun)
+	_gun.position = Vector3(0.1, -0.2, -0.28)
+	_gun.rotation = Vector3.ZERO
+	_gun_dropped = false
+	if _torch_light != null:
+		_torch_light.visible = true
+		GunBuilder.set_torch_lens(_torch_lens, true)
+	# 剛撿起來要一點時間才能再瞄準
+	_react = maxf(_react, 0.5)
+	_shot_t = maxf(_shot_t, 0.5)
+	Sfx.play_at("draw", global_position + Vector3(0, 0.6, 0), 0.0)
 
 
 # ---------------------------------------------------------------- 主迴圈
@@ -562,6 +766,12 @@ func _physics_process(delta: float) -> void:
 	if _think <= 0.0:
 		_think = 0.12
 		_perceive()
+		# 每半秒左右看一下視野裡有沒有屍體
+		_corpse_tick += 1
+		if _corpse_tick >= 4:
+			_corpse_tick = 0
+			if not corpses.is_empty():
+				_look_for_corpses()
 
 	_moving = false
 	match state:
@@ -574,6 +784,11 @@ func _physics_process(delta: float) -> void:
 		St.COMBAT:
 			_combat(delta)
 
+	if leg_broken:
+		# 腳廢了：不管原本想往哪裡走，都動不了
+		velocity.x = 0.0
+		velocity.z = 0.0
+		_moving = false
 	if is_on_floor():
 		velocity.y = -0.5
 	else:
@@ -597,7 +812,7 @@ func _perceive() -> void:
 	_player_lit = true
 	if not player.alive:
 		return
-	var eye := global_position + Vector3(0, 1.6 - CROUCH_DROP * _crouch_k, 0)
+	var eye := global_position + Vector3(0, 1.6 - _drop(), 0)
 	var target := player.global_position + Vector3(0, 0.8 if player.crouching else 1.3, 0)
 	var to := target - eye
 	_dist = to.length()
@@ -634,9 +849,70 @@ func _perceive() -> void:
 
 ## 我的手電筒有沒有照到玩家（to 是從眼睛到玩家的向量）
 func _torch_hits(to: Vector3) -> bool:
-	if _torch_light == null or _dist > TORCH_RANGE:
+	if _torch_light == null or _gun_dropped or _dist > TORCH_RANGE:
 		return false
 	return (-global_basis.z).angle_to(to.normalized()) < deg_to_rad(TORCH_ANGLE + 4.0)
+
+
+## 巡邏時看到同伴的屍體：警戒起來，過去搜索。
+## 已經在警戒或交戰的人只是記下附近的屍體，之後不會再為它們大驚小怪。
+func _look_for_corpses() -> void:
+	if _sees or state == St.DEAD or arm_broken:
+		return
+	var eye := global_position + Vector3(0, 1.6 - _drop(), 0)
+	var fwd := -global_basis.z
+	var space := get_world_3d().direct_space_state
+	for c in corpses:
+		var id := c.get_instance_id()
+		if _known_corpses.has(id):
+			continue
+		var cp := c.corpse_pos + Vector3(0, 0.3, 0)
+		var to := cp - eye
+		var d := to.length()
+		var reach := CORPSE_SIGHT
+		if night:
+			# 夜裡要被燈光或我的手電筒照到才看得遠
+			var lit := player.level != null and player.level.lit_at(c.corpse_pos)
+			if not lit and _torch_light != null and not _gun_dropped and d < TORCH_RANGE:
+				lit = fwd.angle_to(to.normalized()) < deg_to_rad(TORCH_ANGLE + 4.0)
+			if not lit:
+				reach *= CORPSE_NIGHT
+		if d > reach:
+			continue
+		if state != St.PATROL:
+			_known_corpses[id] = true
+			continue
+		var flat := Vector3(to.x, 0.0, to.z)
+		if d > 2.5 and fwd.angle_to(flat.normalized()) > deg_to_rad(62.0):
+			continue
+		if _blocked(space, eye, cp) or Grenade.smoke_blocks(eye, cp):
+			continue
+		_spot_corpse(c)
+		return
+
+
+func _spot_corpse(c: Enemy) -> void:
+	# 躺在一起的屍體算同一個現場，不用一具一具去看
+	var scene: Array[int] = []
+	for o in corpses:
+		if o.corpse_pos.distance_to(c.corpse_pos) < 12.0:
+			scene.append(o.get_instance_id())
+	for id in scene:
+		_known_corpses[id] = true
+	alert_to(c.corpse_pos + Vector3(randf_range(-1.2, 1.2), 0, randf_range(-1.2, 1.2)))
+	# 發現屍體比聽到聲音更緊張：到了現場會多看一陣子
+	_wait = randf_range(6.0, 9.0)
+	found_corpse.emit(self, c)
+	# 喊一聲，附近的同伴也跟著過來
+	for n in get_tree().get_nodes_in_group("enemies"):
+		var e := n as Enemy
+		if e == null or e == self or e.global_position.distance_to(global_position) > 12.0:
+			continue
+		for id in scene:
+			e._known_corpses[id] = true
+		if e.state == St.PATROL:
+			e.alert_to(c.corpse_pos + Vector3(randf_range(-2.0, 2.0), 0, randf_range(-2.0, 2.0)))
+			e._wait = randf_range(5.0, 8.0)
 
 
 func _blocked(space: PhysicsDirectSpaceState3D, from: Vector3, to: Vector3) -> bool:
@@ -745,31 +1021,102 @@ func _combat(delta: float) -> void:
 		_lost_t = 0.0
 	else:
 		_lost_t += delta
-	if _lost_t > 14.0:
-		_leave_combat(St.ALERT)
+	# 太久沒看到玩家就脫離交戰。正在包紮、還有傷要包、或槍還沒撿回來的人會先把事情做完。
+	var busy := mode == Mode.HEAL or ((arm_broken or leg_broken) and bandages > 0) \
+		or (_gun_dropped and not arm_broken)
+	if _lost_t > 14.0 and not busy:
+		# 沒有槍的人不會去搜索，回去照原本的路線走
+		_leave_combat(St.PATROL if arm_broken else St.ALERT)
 		return
 	if mode != Mode.HEAL:
 		_want_heal = bandages > 0 and hp < _max_hp * HEAL_BELOW
 	if _laser != null:
-		_set_laser(_sees and _crouch_k < 0.3,
+		_set_laser(_sees and _crouch_k < 0.3 and armed(),
 			player.global_position + Vector3(0, 0.8 if player.crouching else 1.2, 0))
-	if grenades > 0:
+	if grenades > 0 and armed() and not leg_broken:
 		_try_grenade(delta)
 
+	if mode == Mode.HEAL:
+		_combat_heal(delta)
+	elif leg_broken:
+		_combat_down(delta)
+	elif arm_broken:
+		_combat_unarmed(delta)
+	elif _gun_dropped:
+		_combat_fetch(delta)
+	else:
+		match mode:
+			Mode.TO_COVER:
+				_combat_to_cover(delta)
+			Mode.HIDE:
+				_combat_hide(delta)
+			Mode.PEEK:
+				_combat_peek(delta)
+			_:
+				if stationary:
+					_combat_still(delta)
+				else:
+					_combat_open(delta)
+
+
+## 腳被打廢：跌坐在地上動不了。手上還有槍就繼續開槍；
+## 有繃帶的話，玩家離開視線或停火幾秒就趕快包紮，包好才站得起來。
+func _combat_down(delta: float) -> void:
+	_stop(delta)
+	_crouch = false
+	if bandages > 0 and (not armed() or _lost_t > 0.8 or _hurt_t <= 1.0):
+		_start_heal()
+		return
+	var look := player.global_position if _sees else _last_known
+	_face(look - global_position, delta, 3.5)
+	_try_shoot()
+
+
+## 手被打廢：槍掉了，不能開槍。先逃到掩體後面；有繃帶就包紮，沒有就一直躲著。
+func _combat_unarmed(delta: float) -> void:
 	match mode:
-		Mode.HEAL:
-			_combat_heal(delta)
 		Mode.TO_COVER:
-			_combat_to_cover(delta)
+			_crouch = false
+			_mode_t -= delta
+			var arrived := _nav_move(_cover_pos, _speed * 1.15, delta)
+			if arrived or _flat(_cover_pos - global_position).length() < 0.6:
+				mode = Mode.HIDE
+			elif _mode_t <= 0.0:
+				mode = Mode.OPEN
+				_cover_ok = false
 		Mode.HIDE:
-			_combat_hide(delta)
-		Mode.PEEK:
-			_combat_peek(delta)
+			_stop(delta)
+			_crouch = true
+			_face(_last_known - global_position, delta, 5.0)
+			if bandages > 0:
+				_start_heal()
+			elif _exposed and _cover_cd <= 0.0 and not _go_to_cover("heal"):
+				mode = Mode.OPEN
+				_cover_ok = false
 		_:
-			if stationary:
-				_combat_still(delta)
+			_crouch = false
+			if _cover_cd <= 0.0 and _go_to_cover("heal"):
+				return
+			if bandages > 0 and (_lost_t > 0.6 or _hurt_t <= 1.5):
+				# 附近沒有掩體：趁玩家沒在打自己，原地包紮
+				_start_heal()
+			elif _sees and _dist < 22.0:
+				_back_off(delta)
 			else:
-				_combat_open(delta)
+				_stop(delta)
+				_face(_last_known - global_position, delta, 4.0)
+
+
+## 手包紮好了：跑回去把掉在地上的槍撿起來（太久到不了就當作撿到了，免得卡住）
+func _combat_fetch(delta: float) -> void:
+	_crouch = false
+	_fetch_t += delta
+	var arrived := _nav_move(_gun_pos, _speed * 1.1, delta)
+	if arrived or _flat(_gun_pos - global_position).length() < 1.2 or _fetch_t > 9.0:
+		_pick_up_gun()
+		mode = Mode.OPEN
+		_cover_ok = false
+		_cover_cd = 0.3
 
 
 ## 玩家躲著不出來時，往最後看到他的位置丟一顆手榴彈逼他移動
@@ -806,7 +1153,7 @@ func _try_grenade(delta: float) -> void:
 
 ## 看得到玩家、反應時間過了、槍口也對準了才開槍
 func _try_shoot() -> void:
-	if not _sees or _react > 0.0:
+	if not _sees or _react > 0.0 or not armed():
 		return
 	var to := _flat(player.global_position - global_position)
 	if to.length() < 0.01 or (-global_basis.z).angle_to(to.normalized()) < deg_to_rad(14.0):
@@ -975,15 +1322,16 @@ func _combat_peek(delta: float) -> void:
 func _start_heal() -> void:
 	mode = Mode.HEAL
 	_heal_t = HEAL_TIME
-	_crouch = true
+	_crouch = not leg_broken
 	_bandage_mesh.visible = true
 	Sfx.play_at("bandage", global_position + Vector3(0, 1, 0), -2.0)
 
 
-## 蹲著包紮：期間不能開槍也不能移動，被打也不會中斷
+## 蹲著（腳廢了就坐著）包紮：期間不能開槍也不能移動，被打也不會中斷。
+## 包好後回復生命，被打廢的手腳也一併恢復。
 func _combat_heal(delta: float) -> void:
 	_stop(delta)
-	_crouch = true
+	_crouch = not leg_broken
 	_heal_t -= delta
 	if _heal_t > 0.0:
 		return
@@ -991,6 +1339,7 @@ func _combat_heal(delta: float) -> void:
 	hp = minf(hp + HEAL_AMOUNT, _max_hp)
 	_want_heal = false
 	_bandage_mesh.visible = false
+	_mend()
 	mode = Mode.HIDE if _cover_ok else Mode.OPEN
 	_mode_t = randf_range(0.3, 0.8)
 
@@ -1129,7 +1478,7 @@ func _shoot() -> void:
 
 
 func _fire() -> void:
-	var eye := global_position + Vector3(0, 1.55 - CROUCH_DROP * _crouch_k, 0)
+	var eye := global_position + Vector3(0, 1.55 - _drop(), 0)
 	var muzzle := _muzzle.global_position
 	var target := player.global_position + Vector3(0, 0.75 if player.crouching else 1.15, 0)
 	var base := (target - eye).normalized()
@@ -1140,6 +1489,9 @@ func _fire() -> void:
 		sigma *= 1.5
 	if _flinch > 0.0:
 		sigma *= 1.7
+	if leg_broken:
+		# 坐在地上忍著痛開槍，比較不準
+		sigma *= 1.3
 	var dmg: float = _cfg["dmg"]
 	dmg *= dmg_mult
 	var pellets: int = _cfg["pellets"]
@@ -1181,6 +1533,7 @@ func _jitter(dir: Vector3, sigma_deg: float) -> Vector3:
 func _set_laser(on: bool, target: Vector3) -> void:
 	if _laser == null:
 		return
+	on = on and not _gun_dropped
 	_laser.visible = on
 	if not on:
 		return
@@ -1200,7 +1553,7 @@ func _set_laser(on: bool, target: Vector3) -> void:
 
 ## 沿導航路徑走向目標；回傳 true 代表已抵達（或無法移動）
 func _nav_move(target: Vector3, speed: float, delta: float) -> bool:
-	if stationary:
+	if stationary or leg_broken:
 		_stop(delta)
 		return true
 	if NavigationServer3D.map_get_iteration_id(_nav.get_navigation_map()) == 0:
@@ -1253,14 +1606,30 @@ func _animate(delta: float) -> void:
 	var ratio := clampf(hs / 3.6, 0.0, 1.3)
 	_anim_t += delta * (2.0 + hs * 2.4)
 	var swing := sin(_anim_t) * 0.6 * ratio
-	# 蹲下：身體降低，兩腿一前一後跪低；受擊判定區跟著降低
+	# 蹲下：身體降低，一腳蹲在前面、一腳跪在後面。跌坐（腳廢了）：屁股著地、兩腿往前伸。
+	# 受擊判定區跟著降低。
 	_crouch_k = lerpf(_crouch_k, 1.0 if _crouch else 0.0, 1.0 - exp(-9.0 * delta))
-	var ck := _crouch_k
-	_leg_l.rotation.x = swing * (1.0 - ck) + 1.02 * ck
-	_leg_r.rotation.x = -swing * (1.0 - ck) - 1.02 * ck
-	_model.position.y = absf(sin(_anim_t)) * 0.035 * ratio - CROUCH_DROP * ck
-	_hitboxes[0].position.y = _hitbox_y[0] - CROUCH_DROP * ck
-	_hitboxes[1].position.y = _hitbox_y[1] - CROUCH_DROP * ck
+	_down_k = lerpf(_down_k, 1.0 if leg_broken else 0.0, 1.0 - exp(-7.0 * delta))
+	var dk := _down_k
+	var ck := _crouch_k * (1.0 - dk)
+	var up := 1.0 - ck
+	# 走路：腿前後擺，往後擺的那條腿膝蓋會彎
+	var hip_l := swing * up + 1.75 * ck
+	var hip_r := -swing * up - 0.6 * ck
+	var knee_l := -maxf(-swing, 0.0) * 0.9 * up - 1.85 * ck
+	var knee_r := -maxf(swing, 0.0) * 0.9 * up - 1.25 * ck
+	_leg_l.rotation.x = lerpf(hip_l, 1.5, dk)
+	_leg_r.rotation.x = lerpf(hip_r, 2.0, dk)
+	_knee_l.rotation.x = lerpf(knee_l, -0.05, dk)
+	_knee_r.rotation.x = lerpf(knee_r, -0.8, dk)
+	_torso.rotation.x = -0.1 * dk
+	var drop := _drop()
+	_model.position.y = absf(sin(_anim_t)) * 0.035 * ratio * (1.0 - dk) - drop
+	_hitboxes[0].position.y = _hitbox_y[0] - drop
+	_hitboxes[1].position.y = _hitbox_y[1] - drop
+	# 腿的判定區：跌坐時腿是平放在身體前面的
+	_hitboxes[2].position = Vector3(0.0, lerpf(_hitbox_y[2], 0.16, dk), -0.42 * dk)
+	_hitboxes[2].rotation.x = PI * 0.5 * dk
 	# 交戰時槍口上下對準玩家
 	var pitch := 0.0
 	var lean := 0.0
@@ -1276,8 +1645,12 @@ func _animate(delta: float) -> void:
 		pitch = -0.25
 	elif state == St.COMBAT and mode == Mode.HEAL:
 		pitch = -0.95
+	elif _gun_dropped:
+		# 手上沒槍：縮著身體
+		pitch = -0.2
+		lean = -0.14 * (1.0 - dk)
 	elif state == St.COMBAT and player != null:
-		var to := player.global_position + Vector3(0, 1.1, 0) - (global_position + Vector3(0, 1.36 - CROUCH_DROP * ck, 0))
+		var to := player.global_position + Vector3(0, 1.1, 0) - (global_position + Vector3(0, 1.36 - drop, 0))
 		pitch = clampf(atan2(to.y, Vector2(to.x, to.z).length()), -0.7, 0.7)
 	elif state == St.PATROL:
 		# 打著手電筒巡邏的人把槍端平，光才照得遠
@@ -1290,6 +1663,14 @@ func _animate(delta: float) -> void:
 		_model.rotation.z = sin(_flinch * 30.0) * 0.04
 	else:
 		_model.rotation.z = 0.0
+	# 手臂：平常端著槍；槍掉了就讓受傷的右手垂著、左手按住傷口
+	var ka := 1.0 - exp(-10.0 * delta)
+	if _gun_dropped:
+		_arm_r.rotation = _arm_r.rotation.lerp(Vector3(-1.4, 0.15, 0.0), ka)
+		_arm_l.rotation = _arm_l.rotation.lerp(Vector3(-0.9, -1.25, 0.0), ka)
+	else:
+		_arm_r.rotation = _arm_r.rotation.lerp(ARM_R_REST, ka)
+		_arm_l.rotation = _arm_l.rotation.lerp(ARM_L_REST, ka)
 
 
 # ---------------------------------------------------------------- 死亡
@@ -1307,26 +1688,317 @@ func _die(headshot: bool, dir: Vector3) -> void:
 	_cover_ok = false
 	_blind_t = 0.0
 	_bandage_mesh.visible = false
+	# 槍從手上掉下來
+	_drop_gun()
+	var ground := global_position
+	var falling := _rappel
 	if _rappel:
 		# 垂降途中被打死：直接摔到地上
 		_rappel = false
+		ground.y = _rappel_y
 		var drop := create_tween()
 		drop.tween_property(self, "global_position:y", _rappel_y, 0.45).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
-	if _torch_light != null:
-		_torch_light.visible = false
-		GunBuilder.set_torch_lens(_torch_lens, false)
 	died.emit(self, headshot)
 	Sfx.play_at("flesh", global_position + Vector3(0, 1, 0), -2.0, 0.7)
+	# 屍體留在場上。附近已經在警戒或交戰的同伴是看著他倒下的，之後不會再為這具屍體大驚小怪。
+	corpse_pos = ground
+	corpses.append(self)
+	for n in get_tree().get_nodes_in_group("enemies"):
+		var e := n as Enemy
+		if e != null and e.state != St.PATROL and e.global_position.distance_to(global_position) < 20.0:
+			e._known_corpses[get_instance_id()] = true
+	_death_anim(headshot, dir, ground, falling)
 
-	# 子彈從正面來就往後倒，從背後來就往前倒
-	var from_front := dir.dot(-global_basis.z) < 0.0
-	var fall := deg_to_rad(86.0) if from_front else deg_to_rad(-86.0)
+
+func _exit_tree() -> void:
+	corpses.erase(self)
+
+
+## 倒下的方向（世界座標的水平向量）
+func _fall_vec(kind: String) -> Vector3:
+	if kind == "back":
+		return global_basis.z
+	if kind == "front":
+		return -global_basis.z
+	if kind == "right":
+		return global_basis.x
+	return -global_basis.x
+
+
+## 從 base 往 f 的方向倒下去有沒有空間：不能撞到牆，身體落下的地方也要有差不多高的地面
+## （不然會懸在平台外面，或是插進斜坡裡）
+func _fall_room(space: PhysicsDirectSpaceState3D, base: Vector3, f: Vector3, length: float) -> bool:
+	var far := base + f * length
+	if _blocked(space, base + Vector3(0, 1.0, 0), far + Vector3(0, 0.35, 0)):
+		return false
+	if _blocked(space, base + Vector3(0, 0.4, 0), far + Vector3(0, 0.4, 0)):
+		return false
+	# 身體有寬度：兩側也各看一條線，再橫著掃過身體中段與頭的位置，免得肩膀或頭插進旁邊的箱子
+	var side := f.cross(Vector3.UP).normalized() * 0.34
+	for s in [-1.0, 1.0]:
+		var off: Vector3 = side * float(s)
+		if _blocked(space, base + off * 0.6 + Vector3(0, 0.45, 0), far + off + Vector3(0, 0.3, 0)):
+			return false
+	for k in 2:
+		var c := base + f * (length * (0.55 if k == 0 else 0.95)) + Vector3(0, 0.3, 0)
+		if _blocked(space, c - side * 1.25, c + side * 1.25) or _blocked(space, c + side * 1.25, c - side * 1.25):
+			return false
+	for k in 2:
+		var p := base + f * (length * (0.55 if k == 0 else 1.0))
+		var hit := space.intersect_ray(PhysicsRayQueryParameters3D.create(
+			p + Vector3(0, 0.5, 0), p + Vector3(0, -0.4, 0), 1))
+		if hit.is_empty():
+			return false
+		var gp: Vector3 = hit["position"]
+		if absf(gp.y - base.y) > 0.22:
+			return false
+	return true
+
+
+## 死亡動作：子彈往哪邊飛，人就往哪邊倒——正面中彈往後仰倒、背後中彈跪下再往前趴、
+## 側面中彈往旁邊倒；爆頭和被炸到的倒得特別快，被炸的還會被掀出去一段。
+## 倒下去的方向沒有空間（牆、平台邊緣）就換一邊，四邊都不行就原地癱倒。
+## 動作分三段：膝蓋一軟（中彈的瞬間）→ 倒地 → 落地時彈一下。最後屍體留在原地，身體下慢慢滲出一灘血。
+func _death_anim(headshot: bool, dir: Vector3, base: Vector3, falling: bool) -> void:
+	var space := get_world_3d().direct_space_state
+	var seated := _down_k > 0.5
+	var local := global_basis.inverse() * dir
+	local.y = 0.0
+	var want := "back"
+	if local.length() > 0.05:
+		local = local.normalized()
+		if absf(local.x) > 0.72:
+			want = "right" if local.x > 0.0 else "left"
+		elif local.z < 0.0:
+			want = "front"
+	if death_cause == "execute":
+		# 從背後被刺：往前跪倒
+		want = "front"
+	var order: Array[String] = [want]
+	if seated:
+		order = ["back"]
+	else:
+		var alts: Array[String] = ["back", "front", "left", "right"]
+		alts.shuffle()
+		for alt in alts:
+			if alt != want:
+				order.append(alt)
+	var kind := "heap"
+	for k in order:
+		if _fall_room(space, base, _fall_vec(k), 2.0 if k == "front" else 1.75):
+			kind = k
+			break
+	death_pose = kind
+
+	# 被炸到：整個人被掀出去一段（前面有牆或沒有地面就少飛一點）
+	var shift := 0.0
+	var f := _fall_vec(kind) if kind != "heap" else Vector3.ZERO
+	if death_cause == "grenade" and kind == want and not seated and not falling:
+		for s in 3:
+			var sf := 2.2 - s * 0.7
+			if not _blocked(space, base + Vector3(0, 0.9, 0), base + f * sf + Vector3(0, 0.9, 0)) \
+					and _fall_room(space, base + f * sf, f, 1.75):
+				shift = sf
+				break
+
+	var poses := _death_poses(kind, seated)
+	var a: Dictionary = poses[0]
+	var b: Dictionary = poses[1]
+	if kind == "left" or (kind != "right" and randf() < 0.5):
+		# 左右對調：往左倒，或只是讓每具屍體的姿勢不一樣
+		a = _mirror(a)
+		b = _mirror(b)
+	var quick := headshot or death_cause == "grenade"
+	var t1 := (0.13 if quick else 0.24) * randf_range(0.9, 1.15)
+	var t2 := (0.4 if quick else 0.47) * randf_range(0.92, 1.1)
+	if headshot and a.has("head"):
+		var hr: Vector3 = a["head"]
+		a["head"] = hr * 1.8 + Vector3(0, 0, randf_range(-0.3, 0.3))
+	if death_cause == "grenade" and a.has("pos"):
+		var ap: Vector3 = a["pos"]
+		a["pos"] = ap + Vector3(0, 0.32, 0)
+	# 每具屍體躺的角度都差一點
+	var mr: Vector3 = b.get("model", Vector3.ZERO)
+	b["model"] = Vector3(mr.x, mr.y + randf_range(-0.2, 0.2) + (randf_range(-0.5, 0.5) if shift > 0.0 else 0.0), mr.z)
+
+	if kind == "heap":
+		corpse_pos = base
+	elif seated:
+		corpse_pos = base + f * 0.4
+	else:
+		corpse_pos = base + f * (shift + 0.85)
+	if shift > 0.0:
+		var mv := create_tween()
+		mv.tween_property(self, "global_position", base + f * shift, t1 + t2 * 0.85) \
+			.set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+
 	var tw := create_tween()
 	tw.set_parallel(true)
-	tw.tween_property(_model, "rotation:x", fall, 0.5).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
-	tw.tween_property(_model, "position:y", 0.14, 0.5)
-	tw.tween_property(_upper, "rotation:x", -0.9, 0.4)
-	tw.set_parallel(false)
-	tw.tween_interval(12.0)
-	tw.tween_property(_model, "position:y", -0.6, 1.5)
-	tw.tween_callback(queue_free)
+	_pose(tw, a, t1, false, false)
+	_pose(tw, b, t2, true, true)
+	# 落地：悶悶的一聲，身體彈一下再靜止
+	tw.chain().tween_callback(Sfx.play_at.bind("land", corpse_pos + Vector3(0, 0.2, 0), 0.0, randf_range(0.7, 0.85)))
+	var rest: Vector3 = b.get("pos", _model.position)
+	tw.chain().tween_property(_model, "position:y", rest.y + 0.035, 0.07).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+	tw.chain().tween_property(_model, "position:y", rest.y, 0.1).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN)
+	tw.chain().tween_callback(_settle)
+
+
+## 把一個姿勢（各關節的角度）排進補間動畫。p 的鍵：
+## "pos" 整個人的位移、"model" 整個人的旋轉、"torso" 腰、"head" 頭、"upper" 肩、
+## "leg_l"／"leg_r" 大腿、"knee_l"／"knee_r" 膝蓋、"arm_l"／"arm_r" 手臂。
+## gravity：用越來越快的速度（像被重力拉倒）；chain：接在前一段動作後面。
+func _pose(tw: Tween, p: Dictionary, t: float, gravity: bool, chain: bool) -> void:
+	var nodes := {"pos": _model, "model": _model, "torso": _torso, "head": _head, "upper": _upper,
+		"leg_l": _leg_l, "leg_r": _leg_r, "knee_l": _knee_l, "knee_r": _knee_r, "arm_l": _arm_l, "arm_r": _arm_r}
+	var first := chain
+	for key in p:
+		var k: String = key
+		var node: Node3D = nodes[k]
+		var value: Vector3 = p[k]
+		var step := tw.chain() if first else tw
+		first = false
+		var tweener := step.tween_property(node, "position" if k == "pos" else "rotation", value, t)
+		if gravity:
+			tweener.set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+		else:
+			tweener.set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+
+
+## 把姿勢左右對調
+func _mirror(p: Dictionary) -> Dictionary:
+	var swap := {"leg_l": "leg_r", "leg_r": "leg_l", "knee_l": "knee_r", "knee_r": "knee_l",
+		"arm_l": "arm_r", "arm_r": "arm_l"}
+	var out := {}
+	for key in p:
+		var k: String = key
+		var v: Vector3 = p[k]
+		var nk: String = swap.get(k, k)
+		out[nk] = Vector3(-v.x, v.y, v.z) if k == "pos" else Vector3(v.x, -v.y, -v.z)
+	return out
+
+
+## 各種倒法的姿勢：回傳 [中彈瞬間的姿勢, 倒地後的姿勢]。
+## 角度的方向：身體／腰／頭的 x 為正是往後仰；大腿的 x 為正是往前抬；膝蓋的 x 為負是彎曲；
+## 手臂原本朝前，x 為負是往下垂、為正是往上舉，y 是往左右擺（右手為負是往外張）。
+func _death_poses(kind: String, seated: bool) -> Array:
+	var h := PI * 0.5
+	var z := Vector3.ZERO
+	if kind == "back" and seated:
+		# 坐著的人往後躺平：屁股留在原地，兩腿還是伸在前面
+		return [
+			{"torso": Vector3(0.4, 0, 0), "head": Vector3(0.4, 0, 0), "upper": z,
+				"arm_r": Vector3(-0.6, -0.9, 0), "arm_l": Vector3(-0.5, 0.9, 0)},
+			{"pos": Vector3(0, -0.62, 0), "model": z, "torso": Vector3(1.5, 0, 0.05), "head": Vector3(0.1, 0.7, 0),
+				"upper": z, "leg_l": Vector3(1.52, 0, -0.12), "knee_l": Vector3(-0.03, 0, 0),
+				"leg_r": Vector3(1.75, 0, 0.2), "knee_r": Vector3(-0.85, 0, 0),
+				"arm_r": Vector3(-0.35, -1.75, 0), "arm_l": Vector3(1.97, -1.12, 0)},
+		]
+	if kind == "back":
+		# 往後仰倒：先被打得往後一晃、膝蓋軟掉，再整個人躺平，一條腿屈著、一隻手甩過頭頂
+		return [
+			{"pos": Vector3(0, -0.14, 0.08), "model": Vector3(0.2, 0, 0), "torso": Vector3(0.28, 0, 0),
+				"head": Vector3(0.4, 0, 0), "upper": z,
+				"leg_l": Vector3(0.5, 0, 0), "knee_l": Vector3(-0.9, 0, 0),
+				"leg_r": Vector3(0.3, 0, 0), "knee_r": Vector3(-0.6, 0, 0),
+				"arm_r": Vector3(0.2, -0.9, 0), "arm_l": Vector3(-0.1, 0.8, 0)},
+			{"pos": Vector3(0, 0.2, -0.3), "model": Vector3(h - 0.04, 0, 0.03), "torso": Vector3(0.05, 0, 0.04),
+				"head": Vector3(0.22, 0.7, 0), "upper": z,
+				"leg_l": Vector3(0.06, 0, -0.14), "knee_l": z,
+				"leg_r": Vector3(0.5, 0, 0.2), "knee_r": Vector3(-1.38, 0, 0),
+				"arm_r": Vector3(-0.35, -1.75, 0), "arm_l": Vector3(1.97, -1.12, 0)},
+		]
+	if kind == "front":
+		# 往前趴倒：先跪下去、上半身往前栽，再整個人趴平，臉側向一邊
+		return [
+			{"pos": Vector3(0, -0.38, -0.04), "model": Vector3(-0.15, 0, 0), "torso": Vector3(-0.4, 0, 0),
+				"head": Vector3(-0.35, 0, 0), "upper": z,
+				"leg_l": Vector3(0.6, 0, 0), "knee_l": Vector3(-1.9, 0, 0),
+				"leg_r": Vector3(0.45, 0, 0), "knee_r": Vector3(-1.8, 0, 0),
+				"arm_r": Vector3(-1.25, -0.2, 0), "arm_l": Vector3(-1.3, 0.3, 0)},
+			{"pos": Vector3(0, 0.21, -0.12), "model": Vector3(-h + 0.04, 0, 0.03), "torso": Vector3(-0.04, 0, 0),
+				"head": Vector3(0.12, 1.0, 0), "upper": z,
+				"leg_l": Vector3(-0.04, 0, -0.12), "knee_l": z,
+				"leg_r": Vector3(-0.02, 0, 0.2), "knee_r": Vector3(-0.3, 0, 0),
+				"arm_r": Vector3(0.52, -1.17, 0), "arm_l": Vector3(-1.12, 0.75, 0)},
+		]
+	if kind == "right" or kind == "left":
+		# 往旁邊倒（這裡是往右，往左的話呼叫端會左右對調）：側躺，上面那條腿屈在前面
+		return [
+			{"pos": Vector3(0.1, -0.18, 0), "model": Vector3(0, 0, -0.3), "torso": Vector3(0, 0, -0.2),
+				"head": Vector3(0, 0, -0.3), "upper": z,
+				"leg_l": Vector3(0.35, 0, 0), "knee_l": Vector3(-0.7, 0, 0),
+				"leg_r": Vector3(0.2, 0, 0), "knee_r": Vector3(-0.5, 0, 0),
+				"arm_r": Vector3(-1.0, -0.4, 0), "arm_l": Vector3(-0.3, 0.9, 0)},
+			{"pos": Vector3(-0.15, 0.27, 0), "model": Vector3(0, 0, -h + 0.05), "torso": Vector3(-0.2, 0, 0),
+				"head": Vector3(0, 0, -0.5), "upper": z,
+				"leg_r": Vector3(0.2, 0, 0), "knee_r": Vector3(-0.35, 0, 0),
+				"leg_l": Vector3(0.95, 0, 0.3), "knee_l": Vector3(-1.1, 0, 0),
+				"arm_r": Vector3(-0.25, 0.2, 0), "arm_l": Vector3(-0.2, -0.66, 0)},
+		]
+	if seated:
+		# 坐著、背後又沒有空間：上半身往前垂下去
+		return [
+			{"torso": Vector3(-0.4, 0, 0), "head": Vector3(-0.3, 0, 0), "upper": z},
+			{"torso": Vector3(-1.1, 0, 0.1), "head": Vector3(-0.5, 0.4, 0), "upper": z,
+				"arm_r": Vector3(-0.9, -0.3, 0), "arm_l": Vector3(-1.0, 0.4, 0)},
+		]
+	# 四周都沒有空間：原地跪坐下去，上半身垂在膝蓋上
+	return [
+		{"pos": Vector3(0, -0.25, 0), "torso": Vector3(-0.3, 0, 0), "head": Vector3(-0.3, 0, 0), "upper": z,
+			"leg_l": Vector3(0.5, 0, 0), "knee_l": Vector3(-1.2, 0, 0),
+			"leg_r": Vector3(0.45, 0, 0), "knee_r": Vector3(-1.1, 0, 0),
+			"arm_r": Vector3(-1.2, -0.2, 0), "arm_l": Vector3(-1.2, 0.3, 0)},
+		{"pos": Vector3(0, -0.47, 0.05), "model": Vector3(0, 0, 0.14), "torso": Vector3(-0.95, 0, 0.1),
+			"head": Vector3(-0.5, 0.4, 0), "upper": z,
+			"leg_l": Vector3(0.65, 0, -0.22), "knee_l": Vector3(-2.2, 0, 0),
+			"leg_r": Vector3(0.65, 0, 0.22), "knee_r": Vector3(-2.2, 0, 0),
+			"arm_r": Vector3(-1.0, -0.3, 0), "arm_l": Vector3(-1.1, 0.4, 0)},
+	]
+
+
+## 倒地之後：屍體不再需要運算、受擊判定和導航，身體下滲出一灘血
+func _settle() -> void:
+	set_physics_process(false)
+	for a in _hitboxes:
+		a.queue_free()
+	_hitboxes.clear()
+	if _nav != null:
+		_nav.queue_free()
+		_nav = null
+	_blood_pool()
+
+
+func _blood_pool() -> void:
+	if not is_inside_tree():
+		return
+	var space := get_world_3d().direct_space_state
+	var hit := space.intersect_ray(PhysicsRayQueryParameters3D.create(
+		corpse_pos + Vector3(0, 0.7, 0), corpse_pos + Vector3(0, -0.6, 0), 1))
+	if hit.is_empty():
+		return
+	var normal: Vector3 = hit["normal"]
+	if normal.y < 0.97:
+		return
+	if _pool_mat == null:
+		_pool_mat = StandardMaterial3D.new()
+		_pool_mat.albedo_color = Color(0.3, 0.02, 0.02)
+		_pool_mat.roughness = 0.25
+	var mi := MeshInstance3D.new()
+	var cm := CylinderMesh.new()
+	cm.top_radius = 0.5
+	cm.bottom_radius = 0.5
+	cm.height = 0.006
+	cm.radial_segments = 14
+	cm.rings = 1
+	mi.mesh = cm
+	mi.material_override = _pool_mat
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	get_parent().add_child(mi)
+	var at: Vector3 = hit["position"]
+	mi.global_position = at + Vector3(0, 0.012, 0)
+	mi.rotation.y = randf() * TAU
+	mi.scale = Vector3(0.15, 1.0, 0.15)
+	var tw := mi.create_tween()
+	tw.tween_property(mi, "scale", Vector3(randf_range(0.75, 1.15), 1.0, randf_range(0.6, 0.95)), 6.0) \
+		.set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)

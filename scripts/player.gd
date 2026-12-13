@@ -356,7 +356,7 @@ func _update_execution(delta: float) -> void:
 		var want := e.global_position + e.global_basis.z * 0.8
 		var k := 1.0 - exp(-14.0 * delta)
 		global_position = global_position.lerp(Vector3(want.x, global_position.y, want.z), k)
-		var to := e.global_position + Vector3(0, 1.42, 0) - cam.global_position
+		var to := e.global_position + Vector3(0, e.neck_y(), 0) - cam.global_position
 		yaw = lerp_angle(yaw, atan2(-to.x, -to.z), k)
 		pitch = lerpf(pitch, atan2(to.y, Vector2(to.x, to.z).length()), k)
 	if _exec_t >= EXEC_KILL_AT and not _exec_done:
