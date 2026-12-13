@@ -31,6 +31,10 @@ var raid_count := 0
 var raid_started := false
 var _raid_at := 0.0
 var _raider_n := 0
+## 荒野軍團的裝甲車突襲：這一場要來幾輛（0 = 沒有）、來了沒
+var legion_count := 0
+var legion_started := false
+var cars: Array[ArmoredCar] = []
 ## 上一次提示「守軍發現了屍體」的時間（免得一直洗版）
 var _corpse_note := -99.0
 
@@ -94,8 +98,10 @@ func _ready() -> void:
 	player.bandaged.connect(_on_bandaged)
 
 	_spawn_enemies()
-	# 突襲：開打一陣子之後（或守軍被打掉大半時）直升機才會來
+	_spawn_patrol_cars()
+	# 突襲：開打一陣子之後（或守軍被打掉大半時）直升機或軍團的裝甲車才會來
 	raid_count = int(cfg.get("raid", 0))
+	legion_count = int(cfg.get("legion", 0))
 	_raid_at = randf_range(22.0, 48.0)
 	_build_ui()
 	set_sensitivity(sensitivity, false)
@@ -154,6 +160,224 @@ func _spawn_enemies() -> void:
 		_wire(e)
 		enemies_total += 1
 	enemies_alive = enemies_total
+
+
+# ---------------------------------------------------------------- 裝甲車
+
+## 巢穴裡巡邏的裝甲車：沿著地圖登記的環形道路繞行，幾輛車平均分散在路線上
+func _spawn_patrol_cars() -> void:
+	var want := int(cfg.get("cars", 0))
+	if want <= 0 or level.car_routes.is_empty():
+		return
+	for i in want:
+		var route: Array = level.car_routes[i % level.car_routes.size()]
+		var pts: Array[Vector3] = []
+		for p in route:
+			var v: Vector3 = p
+			pts.append(v)
+		if pts.size() < 2:
+			continue
+		# 起點離玩家越遠越好；第二輛排在下一個路口，兩輛一前一後巡邏
+		var far_i := 0
+		var far_d := -1.0
+		for k in pts.size():
+			var dd := pts[k].distance_to(level.player_spawn)
+			if dd > far_d:
+				far_d = dd
+				far_i = k
+		_add_car(pts, true, (far_i + i) % pts.size(), 0.0)
+
+
+## 放一輛裝甲車到場上，並把車上的人（駕駛、機槍手、乘員）算進敵人數量
+func _add_car(route: Array[Vector3], loop: bool, start_index: int, hold: float) -> ArmoredCar:
+	var car := ArmoredCar.new()
+	car.name = "ArmoredCar_%d" % cars.size()
+	car.game = self
+	car.player = player
+	car.route = route
+	car.loop = loop
+	car.start_index = start_index
+	car.hold = hold
+	car.hp_mult = float(cfg["hp_mult"])
+	car.dmg_mult = float(cfg["dmg_mult"])
+	car.sigma_mult = float(cfg["sigma_mult"])
+	car.night = level.is_night()
+	world.add_child(car)
+	cars.append(car)
+	enemies_total += ArmoredCar.CREW
+	enemies_alive += ArmoredCar.CREW
+	return car
+
+
+## 裝甲車上的人（駕駛或機槍手）被擊斃
+func vehicle_kill(label: String, headshot: bool) -> void:
+	kills += 1
+	enemies_alive -= 1
+	if headshot:
+		headshot_kills += 1
+	hud.add_feed("%s  %s" % ["爆頭擊殺" if headshot else "擊殺", label], Hud.C_ACCENT)
+	if enemies_alive <= 0 and state == GS.PLAYING:
+		_finish(true)
+
+
+## 從停下來的裝甲車下車的人：已經算在敵人數量裡了，下車後朝玩家的方向搜索
+func spawn_dismount(kind: String, pos: Vector3, car: ArmoredCar) -> void:
+	var e := Enemy.new()
+	_raider_n += 1
+	e.name = "Legion_%d" % _raider_n
+	var points: Array[Vector3] = [pos]
+	e.setup(kind, false, points)
+	e.hp_mult = float(cfg["hp_mult"])
+	e.dmg_mult = float(cfg["dmg_mult"])
+	e.sigma_mult = float(cfg["sigma_mult"])
+	e.night = level.is_night()
+	e.player = player
+	world.add_child(e)
+	e.global_position = pos
+	var away := pos - car.global_position
+	e.rotation.y = atan2(-away.x, -away.z)
+	_wire(e)
+	e.alert_to(player.global_position + Vector3(randf_range(-3.0, 3.0), 0, randf_range(-3.0, 3.0)))
+
+
+## 荒野軍團突襲：裝甲車撞破圍牆衝進戰場。找不到車開得進來的地方（地圖太擠）就改用直升機送人。
+func start_legion_raid() -> void:
+	if legion_started or legion_count <= 0:
+		return
+	legion_started = true
+	var came := 0
+	for i in legion_count:
+		var lane := _pick_car_lane()
+		if lane.is_empty():
+			break
+		var start: Vector3 = lane[0]
+		var end: Vector3 = lane[1]
+		var pts: Array[Vector3] = [start, end]
+		_add_car(pts, false, 0, 1.6 + i * 1.2)
+		_breach_fx(start, (end - start).normalized())
+		came += 1
+	if came == 0:
+		raid_count = randi_range(Campaign.RAID_MIN, Campaign.RAID_MAX)
+		start_raid()
+		hud.notify("突襲！荒野軍團搭直升機來了", 5.0)
+		return
+	hud.notify("突襲！荒野軍團的裝甲車撞進了戰場", 5.0)
+	hud.add_feed("荒野軍團：%d 輛裝甲車、%d 人" % [came, came * ArmoredCar.CREW], Hud.C_RED)
+	Sfx.play("explosion", -2.0, 0.8)
+	Sfx.play("headshot", -4.0, 0.6)
+	player.shake(0.5)
+
+
+## 替突襲的裝甲車找一條開得進來的直線：從圍牆內側出發，往場內至少有 9 公尺的空地（車身寬度都要淨空、地面要平），
+## 終點要走得到玩家那裡。回傳 [起點, 終點]；找不到就回傳空陣列。
+func _pick_car_lane() -> Array:
+	var space := get_world_3d().direct_space_state
+	var nav := level.nav_region.get_navigation_map()
+	var lim := level.half - 3.4
+	var me := player.global_position
+	var shape := BoxShape3D.new()
+	shape.size = Vector3(3.0, 1.9, 2.0)
+	var q := PhysicsShapeQueryParameters3D.new()
+	q.shape = shape
+	q.collision_mask = 1 | 4
+	var best: Array = []
+	var best_score := -INF
+	for i in 160:
+		var side := randi() % 4
+		var t := randf_range(-lim + 2.0, lim - 2.0)
+		var start := Vector3(t, 0.0, -lim)
+		var dir := Vector3(0, 0, 1)
+		match side:
+			1:
+				start = Vector3(t, 0.0, lim)
+				dir = Vector3(0, 0, -1)
+			2:
+				start = Vector3(-lim, 0.0, t)
+				dir = Vector3(1, 0, 0)
+			3:
+				start = Vector3(lim, 0.0, t)
+				dir = Vector3(-1, 0, 0)
+		dir = dir.rotated(Vector3.UP, randf_range(-0.3, 0.3))
+		if start.distance_to(me) < 16.0:
+			continue
+		# 別和已經進場的車疊在一起
+		var crowded := false
+		for c in cars:
+			if c.global_position.distance_to(start) < 9.0:
+				crowded = true
+		if crowded:
+			continue
+		var y0 := _ground_y(space, start)
+		if is_nan(y0):
+			continue
+		var face := Basis.looking_at(dir, Vector3.UP)
+		var length := 0.0
+		var step := 0.0
+		while step <= 34.0:
+			var p := start + dir * step
+			if absf(p.x) > lim + 0.1 or absf(p.z) > lim + 0.1:
+				break
+			var y := _ground_y(space, p)
+			if is_nan(y) or absf(y - y0) > 0.15:
+				break
+			q.transform = Transform3D(face, Vector3(p.x, y0 + 1.3, p.z))
+			if not space.intersect_shape(q, 1).is_empty():
+				break
+			length = step
+			step += 1.0
+		# 車頭前面留一點空間，別頂著牆停
+		length -= 2.0
+		if length < 9.0:
+			continue
+		var end := start + dir * length
+		end.y = y0
+		start.y = y0
+		# 別直接停在玩家臉上
+		if end.distance_to(me) < 10.0:
+			continue
+		var on_nav := NavigationServer3D.map_get_closest_point(nav, end)
+		if on_nav.distance_to(end) > 1.5:
+			continue
+		var path := NavigationServer3D.map_get_path(nav, on_nav, me, true)
+		if path.is_empty() or path[path.size() - 1].distance_to(me) > 3.0:
+			continue
+		var seen := space.intersect_ray(PhysicsRayQueryParameters3D.create(
+			player.cam.global_position, end + Vector3(0, 1.6, 0), 1)).is_empty()
+		var score := (3.0 if seen else 0.0) + minf(length, 24.0) * 0.12 - absf(end.distance_to(me) - 20.0) * 0.08 + randf()
+		if score > best_score:
+			best_score = score
+			best = [start, end]
+	return best
+
+
+## 裝甲車撞破圍牆的地方：牆上一個黑洞、一地瓦礫和一團塵土（車子就從這團塵土裡開出來）
+func _breach_fx(start: Vector3, dir: Vector3) -> void:
+	var wall := start - dir * 3.0
+	var face := Basis.looking_at(dir, Vector3.UP)
+	var hole := MeshInstance3D.new()
+	var bm := BoxMesh.new()
+	bm.size = Vector3(3.6, 3.0, 0.5)
+	hole.mesh = bm
+	var black := StandardMaterial3D.new()
+	black.albedo_color = Color(0.015, 0.014, 0.012)
+	black.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	hole.material_override = black
+	hole.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	world.add_child(hole)
+	hole.global_transform = Transform3D(face, wall + Vector3(0, 1.5, 0) - dir * 0.2)
+	for i in 9:
+		var s := randf_range(0.35, 0.95)
+		level.decor(wall + face.x * randf_range(-2.6, 2.6) + dir * randf_range(0.2, 2.6) + Vector3(0, s * 0.3, 0),
+			Vector3(s * 1.3, s * 0.6, s), Tex.mat("concrete"),
+			Vector3(randf_range(-12, 12), randf_range(0, 180), randf_range(-12, 12)), world)
+	var cloud := SmokeCloud.new()
+	cloud.radius = 4.5
+	cloud.life = 7.0
+	cloud.night = level.is_night()
+	cloud.position = start + Vector3(0, 0.3, 0) - dir * 1.0
+	world.add_child(cloud)
+	Fx.explosion(wall + Vector3(0, 1.2, 0))
+	Sfx.play_at("explosion", wall, 4.0, 0.7)
 
 
 ## 這一場最多有幾個敵人帶手榴彈：一般邦國 2 個，大國 5 個
@@ -418,6 +642,10 @@ func _process(delta: float) -> void:
 			var few := elapsed > 6.0 and enemies_alive <= maxi(2, int(ceil(enemies_total * 0.4)))
 			if elapsed >= _raid_at or few:
 				start_raid()
+		if legion_count > 0 and not legion_started and player.alive:
+			var few2 := elapsed > 6.0 and enemies_alive <= maxi(2, int(ceil(enemies_total * 0.4)))
+			if elapsed >= _raid_at or few2:
+				start_legion_raid()
 
 
 func _on_enemy_died(enemy: Enemy, headshot: bool) -> void:

@@ -9,6 +9,9 @@ const COL_HOSTILE := Color(0.86, 0.36, 0.24)
 const COL_LOCKED := Color(0.5, 0.47, 0.42)
 const COL_DAY := Color(1.0, 0.86, 0.5)
 const COL_NIGHT := Color(0.62, 0.72, 1.0)
+## 荒野軍團的巢穴（還在）與已摧毀的巢穴
+const COL_LEGION := Color(0.74, 0.4, 0.86)
+const COL_LEGION_DEAD := Color(0.42, 0.4, 0.44)
 
 ## 程式啟動後第一次進入世界地圖時顯示標題畫面；從戰鬥回來則直接顯示地圖
 static var _booted := false
@@ -257,7 +260,7 @@ func _refresh_info() -> void:
 				ammo += "　·　手電筒"
 			if bool(Campaign.silencers.get(d.id, false)):
 				ammo += "　·　消音管"
-			_info.add_child(_row(d.display_name, ammo))
+			_info.add_child(_row(d.short_name if d.model != "" else d.display_name, ammo))
 		var nades := ""
 		for k in Grenade.ORDER:
 			if Campaign.grenade_count(k) > 0:
@@ -265,7 +268,9 @@ func _refresh_info() -> void:
 		_info.add_child(_row("投擲物", nades.strip_edges() if nades != "" else "沒有（補給站可以買）",
 			UiKit.C_MAIN if nades != "" else UiKit.C_DIM))
 		_info.add_child(_row("累計擊殺", str(Campaign.kills_total)))
-		var tip := UiKit.label("點選地圖上的邦國查看情報。只能進攻與己方領土相鄰的邦國。", 16, UiKit.C_DIM, true)
+		_info.add_child(_row(Campaign.LEGION_NAME, _legion_text(), _legion_color()))
+		var tip := UiKit.label("點選地圖上的邦國查看情報。只能進攻與己方領土相鄰的邦國；紫色的軍團巢穴隨時可以討伐。",
+			16, UiKit.C_DIM, true)
 		_info.add_child(tip)
 		return
 
@@ -278,19 +283,34 @@ func _refresh_info() -> void:
 		COL_NIGHT if night else UiKit.C_MAIN))
 	if night:
 		_info.add_child(_row("夜戰", "敵人看不遠，部分守軍打著手電筒巡邏", COL_NIGHT))
-	_info.add_child(_row("守軍", "%d 人　·　強度 %s" % [n["count"], tier["label"]]))
-	if bool(n.get("big", false)):
-		_info.add_child(_row("大國", "地圖特別大、守軍特別多，建議帶滿子彈、繃帶與投擲物", UiKit.C_ACCENT))
-	_info.add_child(_row("佔領獎勵", "金幣 %d ＋ 擊殺獎金" % n["reward"], UiKit.C_ACCENT))
-	_info.add_child(_row("繳獲糧食", "飽食度 +%d" % n["loot"], UiKit.C_GREEN))
-	_info.add_child(_row("行軍消耗", "飽食度 -%d" % n["march"]))
+	var lair := Campaign.is_lair(selected)
+	if lair:
+		# 巢穴的情報比較多：每一項都壓在一行以內，出征按鈕才不會被擠出畫面
+		_info.add_child(_row("守軍", "%d 人（%s）＋ 裝甲車 %d 輛" % [n["count"], tier["label"], int(n["cars"])]))
+		_info.add_child(_row("討伐獎勵", "金幣 %d ＋ 擊殺獎金" % n["reward"], UiKit.C_ACCENT))
+		_info.add_child(_row("軍械庫", "%d%% 機率找到新型號的槍" % int(round(Campaign.LAIR_GUN_CHANCE * 100.0)),
+			UiKit.C_ACCENT))
+		_info.add_child(_row("飽食度", "行軍 -%d　繳獲 +%d" % [n["march"], n["loot"]]))
+		if not done:
+			var after_h := mini(Campaign.hatred + Campaign.HATRED_ATTACK, Campaign.HATRED_MAX)
+			_info.add_child(_row("仇恨值", "出征 %d → %d，攻下再 +%d" % [Campaign.hatred, after_h, Campaign.HATRED_WIN], COL_LEGION))
+	else:
+		_info.add_child(_row("守軍", "%d 人　·　強度 %s" % [n["count"], tier["label"]]))
+		if bool(n.get("big", false)):
+			_info.add_child(_row("大國", "地圖特別大、守軍特別多，建議帶滿子彈、繃帶與投擲物", UiKit.C_ACCENT))
+		_info.add_child(_row("佔領獎勵", "金幣 %d ＋ 擊殺獎金" % n["reward"], UiKit.C_ACCENT))
+		_info.add_child(_row("繳獲糧食", "飽食度 +%d" % n["loot"], UiKit.C_GREEN))
+		_info.add_child(_row("行軍消耗", "飽食度 -%d" % n["march"]))
+		if not done and Campaign.legion_raid_chance() > 0.0:
+			_info.add_child(_row("軍團突襲", "約 %d%% 機率有裝甲車闖進這場戰鬥" % int(round(Campaign.legion_raid_chance() * 100.0)),
+				COL_LEGION))
 
 	var gap := Control.new()
 	gap.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_info.add_child(gap)
 
 	if Campaign.is_conquered(selected):
-		_info.add_child(UiKit.label("已佔領", 22, UiKit.C_GREEN))
+		_info.add_child(UiKit.label("已摧毀" if lair else "已佔領", 22, UiKit.C_GREEN))
 	elif Campaign.can_attack(selected):
 		var after := maxi(Campaign.satiety - int(n["march"]), 0)
 		var info := Campaign.hunger_info(after)
@@ -299,10 +319,28 @@ func _refresh_info() -> void:
 				17, _hp_color(), true))
 		var warn := UiKit.label("抵達時飽食度 %d　%s" % [after, Campaign.hunger_text(info)], 17, info["color"], true)
 		_info.add_child(warn)
-		var go := UiKit.button("出征", _on_sortie, Vector2(0, 64), 28)
+		var go := UiKit.button("討伐" if lair else "出征", _on_sortie, Vector2(0, 64), 28)
 		_info.add_child(go)
 	else:
 		_info.add_child(UiKit.label("尚未接壤：先攻下與它相鄰的邦國。", 18, UiKit.C_DIM, true))
+
+
+## 荒野軍團目前的態度與突襲機率
+func _legion_text() -> String:
+	if not Campaign.legion_alive():
+		return "已瓦解：三個巢穴都摧毀了，不會再有突襲"
+	var left := Campaign.LAIRS.size() - Campaign.lairs_cleared.size()
+	if Campaign.hatred <= 0:
+		return "%s：%d 個巢穴。不去惹他們，他們就不會來" % [Campaign.hatred_label(), left]
+	return "%s（仇恨 %d / %d），還剩 %d 個巢穴。攻打邦國時 %d%% 會被裝甲車突襲" % [
+		Campaign.hatred_label(), Campaign.hatred, Campaign.HATRED_MAX, left,
+		int(round(Campaign.legion_raid_chance() * 100.0))]
+
+
+func _legion_color() -> Color:
+	if not Campaign.legion_alive():
+		return UiKit.C_GREEN
+	return COL_LEGION if Campaign.hatred > 0 else UiKit.C_DIM
 
 
 func _on_sortie() -> void:
@@ -321,11 +359,15 @@ func _node_pos(n: Dictionary) -> Vector2:
 
 func _node_radius(id: String) -> float:
 	var base := minf(_canvas.size.x, _canvas.size.y) * 0.085
+	if Campaign.is_lair(id):
+		return base * 0.74
 	var big := id == "home" or id == "granary" or bool(Campaign.nation(id).get("big", false))
 	return base * (1.18 if big else 1.0)
 
 
 func _status_color(id: String) -> Color:
+	if Campaign.is_lair(id):
+		return COL_LEGION_DEAD if Campaign.is_conquered(id) else COL_LEGION
 	if Campaign.is_conquered(id):
 		return COL_OWN
 	if Campaign.can_attack(id):
@@ -336,6 +378,7 @@ func _status_color(id: String) -> Color:
 func _all_nodes() -> Array[Dictionary]:
 	var list: Array[Dictionary] = [Campaign.HOME]
 	list.append_array(Campaign.NATIONS)
+	list.append_array(Campaign.LAIRS)
 	return list
 
 
@@ -382,6 +425,9 @@ func _draw_map() -> void:
 		for i in 18:
 			var ang := float(i) / 18.0 * TAU
 			var k := 0.86 + 0.16 * sin(ang * 3.0 + seed_v) + 0.07 * sin(ang * 7.0 + seed_v * 1.7)
+			if Campaign.is_lair(id):
+				# 巢穴畫成帶刺的形狀，一眼就和邦國分得出來
+				k = 1.02 if i % 2 == 0 else 0.7
 			pts.append(p + Vector2(cos(ang), sin(ang) * 0.86) * r * k)
 		c.draw_colored_polygon(pts, Color(col.r, col.g, col.b, 0.42))
 		pts.append(pts[0])
@@ -392,7 +438,11 @@ func _draw_map() -> void:
 
 		# 標記：己方畫旗子，敵方畫難度菱形
 		var mark := p + Vector2(0, -r * 0.46)
-		if Campaign.is_conquered(id):
+		if Campaign.is_lair(id) and Campaign.is_conquered(id):
+			# 已摧毀的巢穴：打個叉
+			c.draw_line(mark + Vector2(-8, -8), mark + Vector2(8, 8), Color(0.9, 0.88, 0.85), 3.0)
+			c.draw_line(mark + Vector2(-8, 8), mark + Vector2(8, -8), Color(0.9, 0.88, 0.85), 3.0)
+		elif Campaign.is_conquered(id):
 			c.draw_line(mark + Vector2(-7, 12), mark + Vector2(-7, -12), Color(0.95, 0.95, 0.85), 2.5)
 			c.draw_colored_polygon(PackedVector2Array([
 				mark + Vector2(-6, -12), mark + Vector2(12, -6), mark + Vector2(-6, 0)]), Color(0.6, 0.95, 0.75))
@@ -404,19 +454,21 @@ func _draw_map() -> void:
 					q + Vector2(0, -6), q + Vector2(5, 0), q + Vector2(0, 6), q + Vector2(-5, 0)]),
 					Color(col.r, col.g, col.b, 1.0).lightened(0.25))
 
-		var name_size := 20
+		var name_size := 17 if Campaign.is_lair(id) else 20
 		var tw := r * 2.6
 		c.draw_string_outline(font, p + Vector2(-tw * 0.5, 9), n["name"], HORIZONTAL_ALIGNMENT_CENTER, tw, name_size, 5,
 			Color(0, 0, 0, 0.85))
 		c.draw_string(font, p + Vector2(-tw * 0.5, 9), n["name"], HORIZONTAL_ALIGNMENT_CENTER, tw, name_size, UiKit.C_MAIN)
 		var sub := "本國"
-		if id != "home":
+		if Campaign.is_lair(id):
+			sub = "已摧毀" if Campaign.is_conquered(id) else "軍團巢穴"
+		elif id != "home":
 			sub = "已佔領" if Campaign.is_conquered(id) else "守軍 %d" % n["count"]
 		c.draw_string_outline(font, p + Vector2(-tw * 0.5, 27), sub, HORIZONTAL_ALIGNMENT_CENTER, tw, 14, 4, Color(0, 0, 0, 0.8))
 		c.draw_string(font, p + Vector2(-tw * 0.5, 27), sub, HORIZONTAL_ALIGNMENT_CENTER, tw, 14, Color(1, 1, 1, 0.75))
 
 	# 圖例
-	var legend := [[COL_OWN, "己方領土"], [COL_HOSTILE, "可進攻"], [COL_LOCKED, "尚未接壤"]]
+	var legend := [[COL_OWN, "己方領土"], [COL_HOSTILE, "可進攻"], [COL_LOCKED, "尚未接壤"], [COL_LEGION, "軍團巢穴"]]
 	var lx := 14.0
 	for item in legend:
 		var lc: Color = item[0]
@@ -543,6 +595,8 @@ func show_intro(first: bool) -> void:
 		+ "子彈（包含手槍）用完要花錢補，打光就只剩小刀。生命值不會自己回復，受的傷會帶到下一場，" \
 		+ "要用繃帶或在補給站花錢治療。每出征一次，白天與夜晚就輪替一次；夜戰建議先替槍加裝手電筒。" \
 		+ "步槍與手槍可以加裝消音管，槍聲傳不遠；但倒下的屍體會留在原地，被巡邏的守軍看到一樣會引來搜索。" \
+		+ "地圖角落的紫色巢穴是荒野軍團的地盤：不用接壤就能討伐，獎金豐厚、還可能找到新型號的槍，" \
+		+ "但每討伐一次，他們就更恨你，之後攻打其他邦國時可能有裝甲車闖進戰場——打爆輪胎或擊斃駕駛才能讓它停下。" \
 		+ "戰死則整個戰役從頭開始。",
 		17, UiKit.C_DIM, true)
 	rules.custom_minimum_size = Vector2(760, 0)
@@ -563,38 +617,53 @@ func show_armory() -> void:
 	var col := _open_modal("armory", 1236.0)
 	col.add_theme_constant_override("separation", 9)
 	_header(col, "軍械庫", "金幣 %d" % Campaign.gold)
-	var legend := ""
-	for u in Campaign.UPGRADES:
-		legend += "%s：%s　　" % [u["name"], u["desc"]]
-	col.add_child(UiKit.label("升級（每項最多 %d 級）　%s" % [Campaign.UPGRADE_MAX, legend.strip_edges()], 15, UiKit.C_DIM))
-	col.add_child(UiKit.label(
-		"手電筒：每把槍各自加裝，戰場上按 F 開關。夜戰時照亮前方，但開著燈也更容易被敵人發現。", 15, UiKit.C_DIM))
-	col.add_child(UiKit.label(
-		"消音管：步槍與手槍可以加裝，戰場上按 X 裝卸。裝上後槍聲只傳得到幾公尺外，夜裡也看不到槍口火光；傷害不變。",
-		15, UiKit.C_DIM))
+	# 每把槍多了一行型號，四把槍加說明一頁放不下：整個清單放進可以捲動的區域，說明在最下面
+	var scroll := ScrollContainer.new()
+	scroll.custom_minimum_size = Vector2(1184, 498)
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	col.add_child(scroll)
+	var list := VBoxContainer.new()
+	list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	list.add_theme_constant_override("separation", 8)
+	scroll.add_child(list)
 	for d in Campaign.weapon_list():
 		# 小刀隨身攜帶，不用買也不能升級
 		if not d.melee:
-			col.add_child(_weapon_card(d))
-	col.add_child(UiKit.label("小刀隨身攜帶、不用子彈：子彈打光時的最後手段，從背後偷襲一刀斃命。", 15, UiKit.C_DIM))
-	col.add_child(_centered(UiKit.button("返回", close_modal, Vector2(220, 50))))
+			list.add_child(_weapon_card(d))
+	var legend := ""
+	for u in Campaign.UPGRADES:
+		legend += "%s：%s　　" % [u["name"], u["desc"]]
+	list.add_child(UiKit.label(
+		"型號：同一個槍種可以換用不同的型號，子彈、升級與配件都跟著槍種，換型號不用重買。新型號可以直接買，攻下荒野軍團的巢穴也有機會找到。",
+		15, UiKit.C_DIM, true))
+	list.add_child(UiKit.label("升級（每項最多 %d 級）　%s" % [Campaign.UPGRADE_MAX, legend.strip_edges()], 15, UiKit.C_DIM))
+	list.add_child(UiKit.label(
+		"手電筒：每把槍各自加裝，戰場上按 F 開關。夜戰時照亮前方，但開著燈也更容易被敵人發現。", 15, UiKit.C_DIM))
+	list.add_child(UiKit.label(
+		"消音管：步槍與手槍可以加裝，戰場上按 X 裝卸。裝上後槍聲只傳得到幾公尺外，夜裡也看不到槍口火光；傷害不變。",
+		15, UiKit.C_DIM, true))
+	list.add_child(UiKit.label("小刀隨身攜帶、不用子彈：子彈打光時的最後手段，從背後偷襲一刀斃命。", 15, UiKit.C_DIM))
+	col.add_child(_centered(UiKit.button("返回", close_modal, Vector2(220, 46))))
 
 
 func _weapon_card(d: WeaponData) -> PanelContainer:
 	var card := PanelContainer.new()
-	var box := UiKit.panel_box(12)
+	var box := UiKit.panel_box(8)
 	box.bg_color = Color(0.13, 0.115, 0.09, 0.9)
 	card.add_theme_stylebox_override("panel", box)
+	var stack := VBoxContainer.new()
+	stack.add_theme_constant_override("separation", 5)
+	card.add_child(stack)
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 14)
-	card.add_child(row)
+	stack.add_child(row)
 	var has := Campaign.owns(d.id)
 
 	# 名稱與數值
 	var info := VBoxContainer.new()
-	info.custom_minimum_size = Vector2(170, 0)
+	info.custom_minimum_size = Vector2(196, 0)
 	info.alignment = BoxContainer.ALIGNMENT_CENTER
-	info.add_child(UiKit.label(d.display_name, 25, UiKit.C_MAIN if has else UiKit.C_DIM))
+	info.add_child(UiKit.label(d.display_name, 21 if d.model != "" else 25, UiKit.C_MAIN if has else UiKit.C_DIM))
 	var dmg := "%d×%d" % [int(round(d.damage)), d.pellets] if d.pellets > 1 else "%d" % int(round(d.damage))
 	info.add_child(UiKit.label("傷害 %s　彈匣 %d" % [dmg, d.mag_size], 16, UiKit.C_DIM))
 	row.add_child(info)
@@ -602,28 +671,30 @@ func _weapon_card(d: WeaponData) -> PanelContainer:
 	if not has:
 		var item: Dictionary = Campaign.SHOP[d.id]
 		var price: int = item["price"]
-		var buy := UiKit.button("購買　金幣 %d" % price, Campaign.buy_weapon.bind(d.id), Vector2(240, 50), 20)
+		var buy := UiKit.button("購買　金幣 %d" % price, Campaign.buy_weapon.bind(d.id), Vector2(240, 46), 20)
 		buy.disabled = Campaign.gold < price
 		buy.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 		row.add_child(buy)
 		var note := UiKit.label("附贈 %d 發子彈。買下後才能補彈與升級。" % item["ammo"], 16, UiKit.C_DIM)
 		note.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 		row.add_child(note)
+		stack.add_child(_model_row(d, false))
 		return card
 
 	# 子彈
 	var ammo := VBoxContainer.new()
-	ammo.custom_minimum_size = Vector2(212, 0)
+	ammo.custom_minimum_size = Vector2(204, 0)
 	ammo.alignment = BoxContainer.ALIGNMENT_CENTER
+	ammo.add_theme_constant_override("separation", 2)
 	if d.reserve < 0:
 		ammo.add_child(UiKit.label("不用子彈", 18, UiKit.C_GREEN))
 	else:
 		var have := int(Campaign.ammo.get(d.id, 0))
 		var cap := Campaign.ammo_cap(d)
-		ammo.add_child(UiKit.label("子彈 %d / %d" % [have, cap], 18, UiKit.C_RED if have == 0 else UiKit.C_MAIN))
-		var mag_price: int = Campaign.SHOP[d.id]["mag_price"]
+		ammo.add_child(UiKit.label("子彈 %d / %d" % [have, cap], 17, UiKit.C_RED if have == 0 else UiKit.C_MAIN))
+		var mag_price := Campaign.mag_price(d.id)
 		var b := UiKit.button("補 %d 發　金幣 %d" % [d.mag_size, mag_price], Campaign.buy_ammo.bind(d.id),
-			Vector2(212, 40), 16)
+			Vector2(204, 34), 16)
 		b.disabled = have >= cap or Campaign.gold < mag_price
 		ammo.add_child(b)
 	row.add_child(ammo)
@@ -631,18 +702,18 @@ func _weapon_card(d: WeaponData) -> PanelContainer:
 	# 手電筒
 	var lit := bool(Campaign.lights.get(d.id, false))
 	var lb := UiKit.button("手電筒　已加裝" if lit else "手電筒　金幣 %d" % Campaign.LIGHT_PRICE,
-		Campaign.buy_light.bind(d.id), Vector2(156, 50), 16)
+		Campaign.buy_light.bind(d.id), Vector2(156, 46), 16)
 	lb.disabled = lit or Campaign.gold < Campaign.LIGHT_PRICE
 	if Campaign.can_silence(d.id):
 		# 能裝消音管的槍：兩顆按鈕上下疊在同一欄
 		var mods := VBoxContainer.new()
 		mods.alignment = BoxContainer.ALIGNMENT_CENTER
-		mods.add_theme_constant_override("separation", 4)
-		lb.custom_minimum_size = Vector2(156, 36)
+		mods.add_theme_constant_override("separation", 3)
+		lb.custom_minimum_size = Vector2(156, 30)
 		mods.add_child(lb)
 		var quiet := bool(Campaign.silencers.get(d.id, false))
 		var sb := UiKit.button("消音管　已加裝" if quiet else "消音管　金幣 %d" % Campaign.SILENCER_PRICE,
-			Campaign.buy_silencer.bind(d.id), Vector2(156, 36), 16)
+			Campaign.buy_silencer.bind(d.id), Vector2(156, 30), 16)
 		sb.disabled = quiet or Campaign.gold < Campaign.SILENCER_PRICE
 		mods.add_child(sb)
 		row.add_child(mods)
@@ -662,12 +733,48 @@ func _weapon_card(d: WeaponData) -> PanelContainer:
 		var price := Campaign.upgrade_price(d.id, track)
 		var tail := "已滿" if price < 0 else "金幣 %d" % price
 		var ub := UiKit.button("%s %s　%s" % [u["name"], pips, tail],
-			Campaign.buy_upgrade.bind(d.id, track), Vector2(182, 50), 15)
+			Campaign.buy_upgrade.bind(d.id, track), Vector2(182, 46), 15)
 		ub.disabled = price < 0 or Campaign.gold < price
 		ub.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 		ups.add_child(ub)
 	row.add_child(ups)
+	stack.add_child(_model_row(d, true))
 	return card
+
+
+## 型號列：基本款與這個槍種的其他型號。已經有的可以換用，還沒有的可以買（買了直接換上）。
+func _model_row(d: WeaponData, has: bool) -> HBoxContainer:
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 8)
+	var head := UiKit.label("型號", 15, UiKit.C_DIM)
+	head.custom_minimum_size = Vector2(40, 0)
+	row.add_child(head)
+	var using := Campaign.model_of(d.id)
+	if has:
+		var base := UiKit.button("● 基本款" if using == "" else "換回基本款", Campaign.equip_model.bind(d.id, ""),
+			Vector2(120, 30), 15)
+		base.disabled = using == ""
+		row.add_child(base)
+	var desc := ""
+	for m in WeaponData.models_for(d.id):
+		var mi: Dictionary = WeaponData.MODELS[m]
+		var b: Button
+		if Campaign.owns_model(m):
+			b = UiKit.button(("● %s" if using == m else "換用 %s") % mi["name"], Campaign.equip_model.bind(d.id, m),
+				Vector2(232, 30), 15)
+			b.disabled = using == m
+			if using == m:
+				desc = mi["desc"]
+		else:
+			b = UiKit.button("%s　金幣 %d" % [mi["name"], mi["price"]], Campaign.buy_model.bind(m), Vector2(264, 30), 15)
+			b.disabled = Campaign.gold < int(mi["price"])
+			b.tooltip_text = mi["desc"]
+		row.add_child(b)
+	var note := UiKit.label(desc, 14, UiKit.C_DIM, true)
+	note.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	note.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(note)
+	return row
 
 
 # ---------------------------------------------------------------- 補給站

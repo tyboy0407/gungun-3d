@@ -37,6 +37,8 @@ const RUN_SPEED := 5.6
 const WALK_SPEED := 2.8
 const CROUCH_SPEED := 2.3
 const JUMP_VELOCITY := 5.2
+## 爬梯子的速度（公尺／秒）
+const CLIMB_SPEED := 3.0
 const GRAVITY := 15.5
 const BASE_FOV := 74.0
 
@@ -73,6 +75,11 @@ var level: Level
 var grenades: Dictionary = {}
 var grenade_sel := "frag"
 var grenades_thrown := 0
+## 正抓著梯子（瞭望塔的掛梯）。貼著梯子往前推就會往上爬，往後拉往下，按跳躍放手。
+var on_ladder := false
+
+var _ladder_cd := 0.0
+var _climb_acc := 0.0
 
 var _reveal_t := 0.0
 var _throw_cd := 0.0
@@ -459,6 +466,9 @@ func _physics_process(delta: float) -> void:
 	var wish := Basis(Vector3.UP, yaw) * Vector3(iv.x, 0.0, iv.y)
 	if wish.length() > 1.0:
 		wish = wish.normalized()
+	_ladder_cd = maxf(_ladder_cd - delta, 0.0)
+	if _climb(wish, speed / RUN_SPEED, active, delta):
+		return
 	var hv := Vector2(velocity.x, velocity.z)
 	var target := Vector2(wish.x, wish.z) * speed
 
@@ -495,6 +505,70 @@ func _physics_process(delta: float) -> void:
 	if global_position.y < -20.0:
 		global_position = spawn_pos + Vector3(0, 1, 0)
 		velocity = Vector3.ZERO
+
+
+## 爬梯子。正抓著梯子時回傳 true（這一幀的移動已經處理完）。
+## 規則：站在梯腳貼著梯子往前推就開始爬；人在半空中碰到梯子會自動抓住，不會摔下去；
+## 往梯子的方向推是往上、往反方向是往下、不動就停在原地；爬到頂繼續推就踏上平台；按跳躍放手。
+func _climb(wish: Vector3, speed_k: float, active: bool, delta: float) -> bool:
+	on_ladder = false
+	if level == null or not alive or _ladder_cd > 0.0:
+		return false
+	var lad := level.ladder_at(global_position)
+	if lad.is_empty():
+		return false
+	var out: Vector3 = lad["out"]
+	var lat: Vector3 = lad["lat"]
+	var top: float = lad["top"]
+	var rel: Vector3 = global_position - lad["pos"]
+	var push := -wish.dot(out)
+	if is_on_floor() and push < 0.3:
+		return false
+	# 站在平台上（腳已經踩在平台高度）往外走：先讓他正常走出去，離開平台邊緣後才會抓住梯子
+	if is_on_floor() and global_position.y >= top - 0.08:
+		return false
+	on_ladder = true
+	_set_crouch(false)
+	if active and Input.is_action_just_pressed("jump"):
+		# 放手：往外跳開
+		on_ladder = false
+		_ladder_cd = 0.45
+		velocity = out * 3.2 + Vector3.UP * 2.0
+		move_and_slide()
+		return true
+	var hv := lat * clampf(-rel.dot(lat) * 6.0, -2.0, 2.0)
+	var vy := 0.0
+	if push > 0.3:
+		vy = CLIMB_SPEED * speed_k
+	elif push < -0.3:
+		vy = -CLIMB_SPEED * speed_k
+	if global_position.y >= top - 0.03:
+		# 到頂了：不再往上，繼續推就往平台上走
+		global_position.y = minf(global_position.y, top)
+		vy = minf(vy, 0.0)
+		if push > 0.3:
+			hv -= out * 3.0
+	else:
+		# 身體和梯子保持固定的距離（才不會卡進平台邊緣或從梯子底下鑽過去）
+		hv += out * clampf((0.45 - rel.dot(out)) * 6.0, -2.0, 2.0)
+		if vy > 0.0:
+			vy = minf(vy, (top - global_position.y) / delta)
+	velocity = Vector3(hv.x, vy, hv.z)
+	move_and_slide()
+	if absf(vy) > 0.1:
+		_climb_acc += absf(vy) * delta
+		if _climb_acc > 0.5:
+			_climb_acc = 0.0
+			Sfx.play("step", -15.0, randf_range(1.2, 1.4))
+	_was_on_floor = true
+	return true
+
+
+## 站在梯腳、還沒開始爬（HUD 用來顯示提示）
+func ladder_hint() -> bool:
+	return alive and not on_ladder and level != null and is_on_floor() \
+		and not level.ladder_at(global_position).is_empty() \
+		and global_position.y < float(level.ladder_at(global_position)["top"]) - 0.5
 
 
 ## 目前的移動方式會不會發出腳步聲（HUD 顯示用）

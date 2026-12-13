@@ -19,7 +19,7 @@ extends Node3D
 ##   中區 (z -10~18)  ：西側倉庫、中央廣場、東側高台
 ##   北區 (z -30~-10) ：貨櫃場、瞭望塔、警衛室
 
-@export_enum("desert", "town", "farm", "port", "forest", "quarry", "factory", "base", "city", "fortress") var preview_map := "desert"
+@export_enum("desert", "town", "farm", "port", "forest", "quarry", "factory", "base", "city", "fortress", "lair") var preview_map := "desert"
 @export_enum("day", "dusk", "dust", "overcast", "night", "night_fog") var preview_sky := "day"
 
 var map_id := "desert"
@@ -30,6 +30,10 @@ var player_yaw := 0.0
 var spawns: Array[Dictionary] = []
 ## 場景裡亮著的燈：{pos, radius}。夜晚時玩家站在燈光下會比較容易被看到。
 var lights: Array[Dictionary] = []
+## 可以攀爬的梯子：{pos 梯腳（梯子平面上）, out 朝外的方向, lat 橫向, base 地面高度, top 爬到頂時腳底的高度}
+var ladders: Array[Dictionary] = []
+## 裝甲車的巡邏路線：每條是一串路面上的點（Vector3），車子照順序繞圈。只有有道路的地圖才有（目前是巢穴）。
+var car_routes: Array = []
 var nav_region: NavigationRegion3D
 ## 可活動範圍的一半（外牆內側的座標）：一般地圖 30，大型地圖 56
 var half := 30.0
@@ -55,12 +59,17 @@ func build(p_map := "desert", p_sky := "day") -> void:
 	rng.seed = 20260
 	spawns.clear()
 	lights.clear()
+	ladders.clear()
+	car_routes.clear()
 	player_spawn = Vector3(0, 0.1, 26)
 	player_yaw = 0.0
 	half = 30.0
 	far_cull = 0.0
 	if map_id == "city" or map_id == "fortress":
 		half = 56.0
+		far_cull = 70.0
+	elif map_id == "lair":
+		half = 46.0
 		far_cull = 70.0
 	var holder := Node3D.new()
 	holder.name = "Generated"
@@ -93,6 +102,8 @@ func build(p_map := "desert", p_sky := "day") -> void:
 			LevelCity.build(self)
 		"fortress":
 			LevelFortress.build(self)
+		"lair":
+			LevelLair.build(self)
 		_:
 			_build_desert()
 	if not Engine.is_editor_hint():
@@ -760,8 +771,9 @@ func _zone_north_yard() -> void:
 	watchtower(Vector3(22, 0, -24))
 
 
-## 瞭望塔：狙擊手站在上面（玩家上不去）
-func watchtower(pos: Vector3) -> void:
+## 瞭望塔：狙擊手站在上面。side 那一側掛著梯子（"e" 東、"w" 西、"n" 北、"s" 南），
+## 玩家貼著梯子往前走就能爬上去；那一側的欄杆中間留了缺口。敵人不會爬梯子。
+func watchtower(pos: Vector3, side := "e") -> void:
 	var wood := Tex.mat("wood_dark")
 	var deck_y := 4.1
 	for sx in [-1.5, 1.5]:
@@ -769,21 +781,61 @@ func watchtower(pos: Vector3) -> void:
 			box(pos + Vector3(sx, deck_y * 0.5, sz), Vector3(0.3, deck_y, 0.3), wood, "wood")
 			decor(pos + Vector3(sx, deck_y + 1.3, sz), Vector3(0.14, 2.4, 0.14), wood)
 	box(pos + Vector3(0, deck_y, 0), Vector3(3.6, 0.25, 3.6), wood, "wood")
-	# 欄杆
-	var ry := deck_y + 0.6
-	box(pos + Vector3(0, ry, -1.72), Vector3(3.6, 0.95, 0.12), wood, "wood")
-	box(pos + Vector3(0, ry, 1.72), Vector3(3.6, 0.95, 0.12), wood, "wood")
-	box(pos + Vector3(-1.72, ry, 0), Vector3(0.12, 0.95, 3.6), wood, "wood")
-	box(pos + Vector3(1.72, ry, 0), Vector3(0.12, 0.95, 3.6), wood, "wood")
 	decor(pos + Vector3(0, deck_y + 2.55, 0), Vector3(4.2, 0.16, 4.2), Tex.mat("roof"))
-	# 斜撐與梯子（裝飾）
-	decor(pos + Vector3(0, 2.0, -1.5), Vector3(3.6, 0.12, 0.12), wood, Vector3(0, 0, 48))
-	decor(pos + Vector3(0, 2.0, 1.5), Vector3(3.6, 0.12, 0.12), wood, Vector3(0, 0, -48))
-	decor(pos + Vector3(-1.5, 2.0, 0), Vector3(0.12, 0.12, 3.6), wood, Vector3(48, 0, 0))
-	decor(pos + Vector3(1.9, 2.05, 0.4), Vector3(0.08, 4.1, 0.08), wood)
-	decor(pos + Vector3(1.9, 2.05, -0.4), Vector3(0.08, 4.1, 0.08), wood)
-	for i in 9:
-		decor(pos + Vector3(1.9, 0.4 + i * 0.44, 0), Vector3(0.06, 0.06, 0.8), wood)
+	var ry := deck_y + 0.6
+	for s in ["n", "s", "w", "e"]:
+		var d := side_vec(s)
+		# 這一側的欄杆與斜撐是沿著 X 還是沿著 Z
+		var along_x := absf(d.z) > 0.5
+		var lat := Vector3(1, 0, 0) if along_x else Vector3(0, 0, 1)
+		if s != side:
+			box(pos + d * 1.72 + Vector3(0, ry, 0), lat * 3.6 + (Vector3.ONE - lat) * Vector3(0.12, 0.95, 0.12), wood, "wood")
+			var tilt := 48.0 if (d.x + d.z) < 0.0 else -48.0
+			decor(pos + d * 1.5 + Vector3(0, 2.0, 0), lat * 3.6 + (Vector3.ONE - lat) * 0.12, wood,
+				Vector3(0, 0, tilt) if along_x else Vector3(tilt, 0, 0))
+			continue
+		# 掛梯子的這一側：欄杆只留兩邊，中間 1.2 公尺是上下平台的缺口
+		for k in [-1.2, 1.2]:
+			box(pos + d * 1.72 + lat * k + Vector3(0, ry, 0), lat * 1.2 + (Vector3.ONE - lat) * Vector3(0.12, 0.95, 0.12),
+				wood, "wood")
+		# 梯子：兩根直桿（高出平台一截當扶手）加橫檔，沒有碰撞，攀爬由 Player 依 ladders 處理
+		var rail_h := deck_y + 1.1
+		for k2 in [-0.4, 0.4]:
+			decor(pos + d * 1.9 + lat * k2 + Vector3(0, rail_h * 0.5, 0), Vector3(0.08, rail_h, 0.08), wood)
+		for i in 10:
+			decor(pos + d * 1.9 + Vector3(0, 0.35 + i * 0.42, 0), lat * 0.8 + (Vector3.ONE - lat) * 0.06, wood)
+		ladders.append({
+			"pos": pos + d * 1.9, "out": d, "lat": lat,
+			"base": pos.y, "top": pos.y + deck_y + 0.125 + 0.05,
+		})
+
+
+## 方位代號對應的水平方向（"e" 東 +X、"w" 西 -X、"n" 北 -Z、"s" 南 +Z）
+static func side_vec(side: String) -> Vector3:
+	match side:
+		"w":
+			return Vector3(-1, 0, 0)
+		"n":
+			return Vector3(0, 0, -1)
+		"s":
+			return Vector3(0, 0, 1)
+	return Vector3(1, 0, 0)
+
+
+## p（腳底的位置）是不是在某一座梯子的攀爬範圍裡。不在就回傳空的 Dictionary。
+## 範圍：梯子外側 0.95 公尺到內側 0.2 公尺（踏上平台的那一步）、左右 0.55 公尺、從地面到平台。
+func ladder_at(p: Vector3) -> Dictionary:
+	for l in ladders:
+		var rel: Vector3 = p - l["pos"]
+		var out: Vector3 = l["out"]
+		var lat: Vector3 = l["lat"]
+		var along := rel.dot(out)
+		if along < -0.2 or along > 0.95 or absf(rel.dot(lat)) > 0.55:
+			continue
+		if p.y < float(l["base"]) - 0.3 or p.y > float(l["top"]) + 0.2:
+			continue
+		return l
+	return {}
 
 
 # ================================================================ 遠景

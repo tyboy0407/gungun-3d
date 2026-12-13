@@ -211,8 +211,9 @@ func _process(delta: float) -> void:
 
 	# 處決提示：站在還沒發現你的敵人背後時出現
 	var can_exec := game.state == Game.GS.PLAYING and player.execute_target() != null
-	_prompt.visible = can_exec and not touch_mode
-	_prompt.text = "按 E 處決"
+	var can_climb := game.state == Game.GS.PLAYING and not can_exec and player.ladder_hint()
+	_prompt.visible = (can_exec and not touch_mode) or can_climb
+	_prompt.text = "按 E 處決" if can_exec else ("往前推搖桿爬上梯子" if touch_mode else "按住 W 爬上梯子")
 
 	if player.bandaging:
 		_notice.text = "包紮中…"
@@ -427,6 +428,16 @@ func _draw_radar() -> void:
 		if p.length() > r - 5.0:
 			p = p.normalized() * (r - 5.0)
 		draw_circle(c + p, 4.0, C_RED)
+	# 裝甲車：紫色方塊（一直顯示，車上的人都死了或下車了才消失）
+	for n3 in get_tree().get_nodes_in_group("vehicles"):
+		var car := n3 as ArmoredCar
+		if car == null or not car.is_threat():
+			continue
+		var cl := inv * (car.global_position - player.global_position)
+		var cp := Vector2(cl.x, cl.z) * scale_px
+		if cp.length() > r - 7.0:
+			cp = cp.normalized() * (r - 7.0)
+		draw_rect(Rect2(c + cp - Vector2(5.5, 5.5), Vector2(11, 11)), Color(0.78, 0.45, 0.95))
 	# 突襲的直升機：黃色菱形
 	for n2 in get_tree().get_nodes_in_group("heli"):
 		var heli := n2 as Node3D
@@ -569,6 +580,9 @@ func show_start() -> void:
 			lines += "\n你的槍沒有裝手電筒（軍械庫可以加裝）。"
 	if bool(cfg.get("big", false)):
 		lines += "\n\n【大國】這張地圖比一般邦國大得多，守軍也多。少數守軍會丟手榴彈逼你離開掩體。"
+	if int(cfg.get("cars", 0)) > 0:
+		lines += "\n\n【裝甲車】%d 輛裝甲車繞著大廈巡邏，車頂的機槍手看到你就會掃射；車身打不穿。\n" % int(cfg["cars"])
+		lines += "打爆 %d 個輪胎，或從擋風窗擊斃駕駛，車才會停——車一停，裡面的人就會下車。機槍手要打頭（防盾擋住了身體）。" % ArmoredCar.TIRES_TO_STOP
 	if int(cfg.get("hp", 100)) < int(cfg.get("max_hp", 100)):
 		lines += "\n\n你帶著傷上場：生命 %d / %d。" % [player.hp, player.max_hp]
 	_menu_body.text = lines
@@ -641,11 +655,25 @@ func show_end(win: bool, result: Dictionary = {}) -> void:
 		_menu_title.text = "任務完成" if win else "任務失敗"
 		_button("再玩一次", game.restart)
 	elif win:
-		_menu_title.text = "已佔領　%s" % result["name"]
-		body += "\n\n佔領獎勵 %d　＋　擊殺 %d　＋　爆頭 %d　＝　金幣 +%d" % [
+		var lair := bool(result.get("lair", false))
+		_menu_title.text = ("已摧毀巢穴　%s" if lair else "已佔領　%s") % result["name"]
+		body += "\n\n%s %d　＋　擊殺 %d　＋　爆頭 %d　＝　金幣 +%d" % ["討伐獎勵" if lair else "佔領獎勵",
 			result["base"], result["kill_bonus"], result["head_bonus"], result["total"]]
 		body += "\n繳獲糧食：飽食度 +%d（目前 %d）　　持有金幣 %d" % [
 			result["loot"], result["satiety"], result["gold"]]
+		if lair:
+			var gun := str(result.get("gun", ""))
+			if gun != "":
+				body += "\n\n在軍團的軍械庫裡找到一把新槍：%s（已經換上，可以在軍械庫換回來）" % WeaponData.MODELS[gun]["name"]
+			elif int(result.get("gun_gold", 0)) > 0:
+				body += "\n\n軍械庫裡的槍你都有了，把它們賣掉換了金幣 +%d" % int(result["gun_gold"])
+			else:
+				body += "\n\n軍械庫裡沒找到用得上的槍。"
+			if bool(result.get("legion_alive", true)):
+				body += "\n荒野軍團的仇恨值升到 %d / %d，還剩 %d 個巢穴——之後攻打其他邦國時，更容易被裝甲車突襲。" % [
+					int(result["hatred"]), Campaign.HATRED_MAX, int(result["lairs_left"])]
+			else:
+				body += "\n三個巢穴全數摧毀，荒野軍團就此瓦解，再也不會有裝甲車突襲。"
 		if bool(result["victory"]):
 			body += "\n\n最後一座糧倉也落入灰穗邦手中。"
 		_button("返回世界地圖", game.to_map)

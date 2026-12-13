@@ -2,7 +2,10 @@ class_name WeaponData
 extends RefCounted
 ## 槍枝數值表。想調整手感（傷害、射速、後座力、散佈）改這裡就好。
 
+## 槍種：pistol / rifle / sniper / shotgun / knife。彈藥、升級、手電筒、消音管都是跟著槍種走的。
 var id := ""
+## 目前用的型號（MODELS 的 key）；空字串代表基本款
+var model := ""
 var display_name := ""
 var short_name := ""
 ## 全自動（按住連射）或半自動（一按一發）
@@ -78,6 +81,145 @@ var melee := false
 var melee_range := 2.2
 ## 從背後砍，或敵人還沒發現玩家時的傷害倍率
 var backstab_mult := 4.0
+
+
+## 同一個槍種底下的其他型號。cat 槍種、price 軍械庫的價格、mag_price 補一個彈匣的價格。
+## 數值在 apply_model() 裡；外觀在 GunBuilder._variant() 裡。想加新型號：這裡加一筆，那兩處各加一段。
+const MODELS := {
+	"pistol_heavy": {
+		"cat": "pistol", "name": "重型手槍「鐵砧」", "short": "重手槍", "price": 340, "mag_price": 16,
+		"desc": "大口徑、七發彈匣。兩槍就能放倒一個人，但後座力大、射速慢。",
+	},
+	"rifle_battle": {
+		"cat": "rifle", "name": "戰鬥步槍「長釘」", "short": "戰鬥步槍", "price": 620, "mag_price": 30,
+		"desc": "全威力彈、二十發彈匣。單發傷害高、打得遠，連射很難壓住。",
+	},
+	"rifle_smg": {
+		"cat": "rifle", "name": "衝鋒槍「黃蜂」", "short": "衝鋒槍", "price": 480, "mag_price": 24,
+		"desc": "射速極快、邊跑邊打也準，槍聲比較小。距離一拉開傷害就掉得很快。",
+	},
+	"sniper_semi": {
+		"cat": "sniper", "name": "半自動狙擊槍「獵隼」", "short": "半自動狙擊", "price": 760, "mag_price": 38,
+		"desc": "十發彈匣、不用拉栓，開鏡可以連續射擊。單發威力比栓動式低，打身體要兩槍。",
+	},
+	"shotgun_auto": {
+		"cat": "shotgun", "name": "連發散彈槍「拆門者」", "short": "連發散彈", "price": 560, "mag_price": 24,
+		"desc": "半自動、不用拉護木，近距離可以連續轟擊。散佈比較大、彈倉少一發。",
+	},
+}
+
+
+## 某個槍種有哪些型號（不含基本款）
+static func models_for(cat: String) -> Array[String]:
+	var list: Array[String] = []
+	for m in MODELS:
+		if str(MODELS[m]["cat"]) == cat:
+			list.append(str(m))
+	return list
+
+
+## 把一把基本款的數值換成指定型號的數值。型號不存在或槍種不對就什麼都不做。
+static func apply_model(d: WeaponData, model_id: String) -> void:
+	if not MODELS.has(model_id) or str(MODELS[model_id]["cat"]) != d.id:
+		return
+	var info: Dictionary = MODELS[model_id]
+	d.model = model_id
+	d.display_name = info["name"]
+	d.short_name = info["short"]
+	match model_id:
+		"pistol_heavy":
+			d.fire_interval = 0.3
+			d.damage = 58.0
+			d.head_mult = 3.0
+			d.mag_size = 7
+			d.reserve = 28
+			d.reserve_max = 35
+			d.pickup_ammo = 4
+			d.reload_time = 1.9
+			d.pattern = [Vector2(3.4, 0.0)]
+			d.recoil_jitter = Vector2(0.45, 0.85)
+			d.recoil_recover = 8.0
+			d.spread_shot = 1.1
+			d.spread_max = 3.8
+			d.kick_z = 0.06
+			d.kick_rot = 12.0
+			d.falloff_start = 20.0
+			d.falloff_end = 60.0
+			d.falloff_min = 0.65
+			d.volume = 1.0
+			d.noise_radius = 32.0
+		"rifle_battle":
+			d.fire_interval = 0.15
+			d.damage = 48.0
+			d.mag_size = 20
+			d.reserve = 80
+			d.reserve_max = 100
+			d.pickup_ammo = 7
+			d.reload_time = 2.5
+			for i in d.pattern.size():
+				d.pattern[i] = Vector2(d.pattern[i].x * 1.5, d.pattern[i].y * 1.25)
+			d.recoil_jitter = Vector2(0.2, 0.26)
+			d.spread_shot = 0.16
+			d.spread_max = 1.7
+			d.kick_z = 0.032
+			d.kick_rot = 3.4
+			d.falloff_start = 38.0
+			d.falloff_end = 110.0
+			d.falloff_min = 0.8
+			d.volume = 1.0
+			d.noise_radius = 39.0
+		"rifle_smg":
+			d.fire_interval = 0.07
+			d.damage = 21.0
+			d.mag_size = 35
+			d.reserve = 140
+			d.reserve_max = 175
+			d.pickup_ammo = 12
+			d.reload_time = 1.9
+			for i in d.pattern.size():
+				d.pattern[i] = d.pattern[i] * 0.6
+			d.spread_base = 0.32
+			d.spread_move = 1.5
+			d.spread_air = 5.0
+			d.kick_z = 0.014
+			d.kick_rot = 1.5
+			d.falloff_start = 12.0
+			d.falloff_end = 40.0
+			d.falloff_min = 0.5
+			d.volume = -2.0
+			d.noise_radius = 27.0
+			d.draw_time = 0.3
+		"sniper_semi":
+			d.fire_interval = 0.4
+			d.damage = 80.0
+			d.head_mult = 2.5
+			d.mag_size = 10
+			d.reserve = 30
+			d.reserve_max = 40
+			d.pickup_ammo = 3
+			d.reload_time = 2.8
+			d.pattern = [Vector2(3.4, 0.0)]
+			d.recoil_jitter = Vector2(0.4, 0.8)
+			d.recoil_recover = 6.5
+			d.scope_fov = 22.0
+			d.scope_spread = 0.05
+			d.kick_z = 0.06
+			d.kick_rot = 6.0
+			d.cycle = ""
+			d.volume = 1.0
+			d.noise_radius = 42.0
+		"shotgun_auto":
+			d.fire_interval = 0.36
+			d.damage = 13.0
+			d.pellets = 8
+			d.mag_size = 6
+			d.reserve = 24
+			d.reserve_max = 30
+			d.shell_time = 0.42
+			d.pattern = [Vector2(3.6, 0.0)]
+			d.pellet_spread = 4.0
+			d.kick_z = 0.06
+			d.cycle = ""
 
 
 static func all() -> Array[WeaponData]:

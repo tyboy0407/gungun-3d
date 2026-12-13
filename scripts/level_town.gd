@@ -236,4 +236,4 @@ static func _streets(l: Level) -> void:
 	l.crate(-27.5, 3.0, 1.3)
 	l.crate(-27.6, 1.6, 1.0, 0.0, 20.0)
 	# 橫街東端的檢查哨
-	l.watchtower(Vector3(26.5, 0, 0))
+	l.watchtower(Vector3(26.5, 0, 0), "w")

@@ -48,6 +48,7 @@ func _ready() -> void:
 	_streams["bounce"] = _click(0.06, 620.0, 0.6)
 	_streams["beep"] = _tone([2100.0], 0.07, 22.0, 0.4)
 	_streams["heli"] = _rotor()
+	_streams["engine"] = _engine()
 
 	for i in 12:
 		var p := AudioStreamPlayer.new()
@@ -117,6 +118,28 @@ func _rotor() -> AudioStreamWAV:
 	w.loop_end = n
 	return w
 
+
+
+## 裝甲車的柴油引擎：每秒 22 下的低沉爆震加上一點機械雜音，可以無縫循環（音高會隨車速改變）
+func _engine() -> AudioStreamWAV:
+	var dur := 1.0
+	var n := int(dur * RATE)
+	var data := PackedByteArray()
+	data.resize(n * 2)
+	var lpv := 0.0
+	for i in n:
+		var t := float(i) / RATE
+		var noise := _rng.randf_range(-1.0, 1.0)
+		var beat := fposmod(t * 22.0, 1.0)
+		var env := exp(-beat * 4.5)
+		lpv += (noise - lpv) * 0.05
+		var s := sin(TAU * 44.0 * t) * 0.42 + sin(TAU * 88.0 * t) * 0.2 * env + lpv * env * 3.2 + sin(TAU * 132.0 * t) * 0.06
+		data.encode_s16(i * 2, int(clampf(s, -1.0, 1.0) * 24000.0))
+	var w := _wav(data)
+	w.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	w.loop_begin = 0
+	w.loop_end = n
+	return w
 
 
 func _wav(data: PackedByteArray) -> AudioStreamWAV:

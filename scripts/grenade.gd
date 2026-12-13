@@ -217,6 +217,12 @@ func _explode(pos: Vector3) -> void:
 			k *= 0.3
 		e.take_hit(float(cfg["dmg"]) * k, "body", (chest - src).normalized(),
 			player.global_position if _valid_player() else pos, "grenade")
+	# 裝甲車：炸得到輪胎和車頂的機槍手（敵人丟的不算）
+	if not from_enemy:
+		for v in get_tree().get_nodes_in_group("vehicles"):
+			var car := v as ArmoredCar
+			if car != null:
+				car.blast(src, radius, float(cfg["dmg"]))
 	if _valid_player() and player.alive:
 		var body := player.global_position + Vector3(0, 0.9, 0)
 		var pd := src.distance_to(body)

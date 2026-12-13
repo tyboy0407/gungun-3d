@@ -13,6 +13,8 @@ extends Node
 ##   治療、手電筒、消音管的價格      → HEAL_PRICE / LIGHT_PRICE / SILENCER_PRICE
 ##   投擲物的價格與攜帶上限          → GRENADE_PRICES / GRENADE_MAX（威力在 grenade.gd 的 KINDS）
 ##   直升機突襲的機率與人數          → RAID_CHANCE / RAID_MIN / RAID_MAX
+##   荒野軍團的巢穴、仇恨值與突襲    → LAIRS / HATRED_* / LEGION_*（裝甲車本身在 armored_car.gd）
+##   槍枝型號的價格與數值            → WeaponData.MODELS / WeaponData.apply_model()
 ##   飢餓的懲罰                      → hunger_info()
 
 signal changed
@@ -50,6 +52,20 @@ const GRENADE_PRICES := {"frag": 35, "flash": 25, "smoke": 20}
 const RAID_CHANCE := 0.1
 const RAID_MIN := 5
 const RAID_MAX := 10
+## ---- 荒野軍團：不是邦國的武裝集團，占著荒郊野外的廢棄大廈當巢穴，開著裝甲車到處跑 ----
+## 討伐巢穴一次（不論輸贏）增加的仇恨值、攻下巢穴再增加的仇恨值、仇恨值上限
+const HATRED_ATTACK := 2
+const HATRED_WIN := 1
+const HATRED_MAX := 9
+## 攻打其他邦國時被裝甲車突襲的機率：每 1 點仇恨值加這麼多，最高到 LEGION_RAID_MAX。
+## 仇恨值是 0（從沒惹過他們）就不會來；三個巢穴全部摧毀後軍團瓦解，也不會再來。
+const LEGION_RAID_PER_HATRED := 0.1
+const LEGION_RAID_MAX := 0.8
+## 仇恨值到這個數字，突襲會一次來兩輛裝甲車
+const LEGION_TWO_CARS := 6
+## 攻下巢穴時，有這個機率找到一把還沒有的新型號槍枝；全部型號都有了就改拿這麼多金幣
+const LAIR_GUN_CHANCE := 0.6
+const LAIR_GUN_GOLD := 200
 ## 夜晚時，各種白天天候對應的夜間天候
 const NIGHT_SKY := {"day": "night", "dusk": "night", "dust": "night_fog", "overcast": "night_fog"}
 
@@ -153,10 +169,31 @@ const NATIONS: Array[Dictionary] = [
 	},
 ]
 
+## 荒野軍團的巢穴：不算在統一全境的條件裡，也不受「只能打相鄰邦國」的限制，隨時可以討伐。
+## cars：在巢穴裡巡邏的裝甲車數量（每輛車有駕駛、機槍手與車內的乘員，不算在 count 裡）。
+const LEGION_NAME := "荒野軍團"
+const LAIRS: Array[Dictionary] = [
+	{
+		"id": "lair_rust", "name": "鏽塔", "title": "荒野軍團的巢穴", "pos": Vector2(0.1, 0.9), "lair": true,
+		"map": "lair", "sky": "dust", "tier": 2, "count": 8, "cars": 1, "reward": 520, "march": 22, "loot": 8,
+		"desc": "蓋到一半就被遺棄的大廈。軍團的一支分隊占著它，一輛裝甲車繞著大樓巡邏。",
+	},
+	{
+		"id": "lair_bone", "name": "骸骨大廈", "title": "荒野軍團的巢穴", "pos": Vector2(0.9, 0.9), "lair": true,
+		"map": "lair", "sky": "overcast", "tier": 3, "count": 11, "cars": 2, "reward": 780, "march": 24, "loot": 10,
+		"desc": "只剩鋼筋骨架的舊辦公大樓，軍團拿它當軍械庫。兩輛裝甲車輪流繞行。",
+	},
+	{
+		"id": "lair_crown", "name": "斷冠塔", "title": "荒野軍團的本營", "pos": Vector2(0.91, 0.07), "lair": true,
+		"map": "lair", "sky": "dusk", "tier": 4, "count": 14, "cars": 2, "reward": 1150, "march": 26, "loot": 12,
+		"desc": "軍團頭目的本營：頂樓被炸斷的高塔。守軍是軍團裡最老練的一批人。",
+	},
+]
+
 const MAP_NAMES := {
 	"desert": "沙漠據點", "town": "廢墟城鎮", "farm": "農莊糧倉", "port": "貨櫃港口",
 	"forest": "枯林營地", "quarry": "採石礦場", "factory": "廢棄工廠", "base": "軍事基地",
-	"city": "廢墟都市（大型）", "fortress": "山城要塞（大型）",
+	"city": "廢墟都市（大型）", "fortress": "山城要塞（大型）", "lair": "荒野廢棄大廈",
 }
 const SKY_NAMES := {
 	"day": "晴朗", "dusk": "黃昏", "dust": "沙塵", "overcast": "陰天", "night": "夜晚", "night_fog": "霧夜",
@@ -215,6 +252,12 @@ var lights: Dictionary = {}
 var silencers: Dictionary = {}
 ## 身上的投擲物 {"frag": 數量, "flash": 數量, "smoke": 數量}，加起來最多 GRENADE_MAX
 var grenades: Dictionary = {}
+## 各槍種目前裝備的型號 {槍種: 型號 id}（沒有就是基本款）、已經擁有的型號 {型號 id: true}
+var models: Dictionary = {}
+var models_owned: Dictionary = {}
+## 已經摧毀的荒野軍團巢穴、軍團對玩家的仇恨值（只升不降）
+var lairs_cleared: Array[String] = []
+var hatred := 0
 var food_bought := 0
 var kills_total := 0
 ## 跨戰役保留的紀錄
@@ -230,6 +273,14 @@ var debug_sky := "day"
 var force_raid: Variant = null
 ## 測試用：靶場關卡的守軍人數。-- --count=30
 var debug_count := 10
+## 測試用：強制每場戰鬥都發生（true）或都不發生（false）裝甲車突襲。-- --legion / --no-legion
+var force_legion: Variant = null
+## 測試用：靶場關卡裡巡邏的裝甲車數量（-1 = 巢穴地圖 1 輛、其他地圖 0 輛）。-- --cars=2
+var debug_cars := -1
+## 測試用：靶場關卡用的槍枝型號 {槍種: 型號 id}。-- --models=rifle_battle,pistol_heavy
+var debug_models: Dictionary = {}
+## 測試用：攻下巢穴一定（true）或一定不會（false）找到新槍；null 代表照機率
+var force_lair_gun: Variant = null
 
 
 func _ready() -> void:
@@ -246,32 +297,96 @@ func _ready() -> void:
 			force_raid = true
 		elif a == "--no-raid":
 			force_raid = false
+		elif a == "--legion":
+			force_legion = true
+		elif a == "--no-legion":
+			force_legion = false
+		elif a.begins_with("--cars="):
+			debug_cars = maxi(int(a.substr(7)), 0)
+		elif a.begins_with("--models="):
+			for m in a.substr(9).split(",", false):
+				if WeaponData.MODELS.has(m):
+					debug_models[str(WeaponData.MODELS[m]["cat"])] = m
 		if a.begins_with("--campaign-test="):
-			var t := CampaignTest.new()
+			var t: CampaignTest = LegionTest.new() if _legion_test() else CampaignTest.new()
 			t.name = "CampaignTest"
 			t.out_dir = a.substr(16)
 			add_child(t)
 
 
+## 命令列有沒有指定「掛梯／槍枝型號／荒野軍團」這一組測試（見 legion_test.gd）
+func _legion_test() -> bool:
+	for a in OS.get_cmdline_user_args():
+		if a in ["--ctest-ladder", "--ctest-models", "--ctest-car", "--ctest-gunner", "--ctest-lair", "--ctest-lairmap", "--ctest-mapshot", "--ctest-legion"]:
+			return true
+	return false
+
+
 # ---------------------------------------------------------------- 查詢
 
+## 邦國或巢穴的資料
 func nation(id: String) -> Dictionary:
 	if id == "home":
 		return HOME
 	for n in NATIONS:
 		if n["id"] == id:
 			return n
+	for l in LAIRS:
+		if l["id"] == id:
+			return l
 	return {}
 
 
+func is_lair(id: String) -> bool:
+	return bool(nation(id).get("lair", false))
+
+
+## 已佔領的邦國，或已摧毀的巢穴
 func is_conquered(id: String) -> bool:
-	return id == "home" or conquered.has(id)
+	return id == "home" or conquered.has(id) or lairs_cleared.has(id)
 
 
-## 只能進攻與己方領土（本國或已佔領的邦國）相鄰的邦國
+## 荒野軍團還在不在（三個巢穴還沒全部摧毀）
+func legion_alive() -> bool:
+	return lairs_cleared.size() < LAIRS.size()
+
+
+## 攻打一般邦國時被裝甲車突襲的機率（0~1）
+func legion_raid_chance() -> float:
+	if hatred <= 0 or not legion_alive():
+		return 0.0
+	return minf(hatred * LEGION_RAID_PER_HATRED, LEGION_RAID_MAX)
+
+
+## 仇恨值的說法（世界地圖顯示用）
+func hatred_label() -> String:
+	if not legion_alive():
+		return "已瓦解"
+	if hatred <= 0:
+		return "互不侵犯"
+	if hatred < 4:
+		return "記仇"
+	if hatred < LEGION_TWO_CARS:
+		return "敵視"
+	return "不共戴天"
+
+
+## 這一場會不會被荒野軍團突襲，來幾輛裝甲車（0 = 不會）
+func _roll_legion() -> int:
+	var hit := randf() < legion_raid_chance()
+	if force_legion != null:
+		hit = bool(force_legion) and legion_alive()
+	if not hit:
+		return 0
+	return 2 if hatred >= LEGION_TWO_CARS else 1
+
+
+## 只能進攻與己方領土（本國或已佔領的邦國）相鄰的邦國；巢穴不受這個限制
 func can_attack(id: String) -> bool:
-	if id == "home" or conquered.has(id):
+	if id == "home" or is_conquered(id):
 		return false
+	if is_lair(id):
+		return true
 	var adj: Array = nation(id).get("adj", [])
 	for other in adj:
 		if is_conquered(other):
@@ -405,9 +520,42 @@ func apply_upgrades(d: WeaponData) -> void:
 	d.shell_time *= 1.0 - 0.08 * ml
 
 
-## 套用升級後的武器（順序固定：手槍、步槍、狙擊槍、散彈槍、小刀）
+## 這個槍種目前用的型號（"" = 基本款）。靶場測試用 --models 指定的。
+func model_of(cat: String) -> String:
+	if not active:
+		return str(debug_models.get(cat, ""))
+	var m := str(models.get(cat, ""))
+	return m if owns_model(m) else ""
+
+
+func owns_model(model_id: String) -> bool:
+	return model_id != "" and bool(models_owned.get(model_id, false))
+
+
+## 還沒有的型號
+func models_missing() -> Array[String]:
+	var list: Array[String] = []
+	for m in WeaponData.MODELS:
+		if not owns_model(str(m)):
+			list.append(str(m))
+	return list
+
+
+## 補一個彈匣的價格（型號不同，價格也不同）
+func mag_price(weapon_id: String) -> int:
+	var m := model_of(weapon_id)
+	if m != "":
+		return int(WeaponData.MODELS[m]["mag_price"])
+	return int(SHOP[weapon_id]["mag_price"])
+
+
+## 套用型號與升級後的武器（順序固定：手槍、步槍、狙擊槍、散彈槍、小刀）
 func weapon_list(with_upgrades := true) -> Array[WeaponData]:
 	var list := WeaponData.all()
+	for d in list:
+		var m := model_of(d.id)
+		if m != "":
+			WeaponData.apply_model(d, m)
 	if active and with_upgrades:
 		for d in list:
 			apply_upgrades(d)
@@ -454,6 +602,10 @@ func new_run() -> void:
 	lights = {}
 	silencers = {}
 	grenades = {}
+	models = {}
+	models_owned = {}
+	lairs_cleared = []
+	hatred = 0
 	food_bought = 0
 	kills_total = 0
 	battle = {}
@@ -470,12 +622,20 @@ func begin_battle(id: String) -> bool:
 	var tier: Dictionary = TIERS[int(n["tier"])]
 	var hunger := hunger_info(satiety)
 	var night := is_night()
+	var lair := is_lair(id)
+	# 討伐巢穴：不管打不打得下來，軍團都會記仇
+	if lair:
+		hatred = mini(hatred + HATRED_ATTACK, HATRED_MAX)
+	# 一場戰鬥最多一種突襲：軍團的裝甲車來了，直升機就不會來
+	var legion := 0 if lair else _roll_legion()
 	battle = {
 		"debug": false, "nation": id, "name": n["name"], "title": n["title"], "desc": n["desc"],
 		"map": n["map"], "sky": battle_sky(id), "night": night, "count": n["count"],
 		"hp_mult": tier["hp"], "dmg_mult": tier["dmg"], "sigma_mult": tier["sigma"],
 		"bandage_chance": tier["bandage"], "bandages": bandages,
-		"grenades": grenades.duplicate(), "raid": _roll_raid(), "big": bool(n.get("big", false)),
+		"grenades": grenades.duplicate(), "raid": 0 if (lair or legion > 0) else _roll_raid(),
+		"big": bool(n.get("big", false)),
+		"lair": lair, "cars": int(n.get("cars", 0)), "legion": legion,
 		# 生命值從上一場帶過來，不會回滿；飢餓時還會被生命上限壓低
 		"max_hp": hunger["hp"], "hp": clampi(hp, 1, int(hunger["hp"])),
 		"speed": hunger["speed"], "hunger": hunger_text(hunger),
@@ -498,6 +658,9 @@ func battle_config() -> Dictionary:
 		"bandage_chance": 0.4, "bandages": 2,
 		"grenades": {"frag": 1, "flash": 1, "smoke": 1}, "raid": _debug_raid(),
 		"big": debug_map == "city" or debug_map == "fortress",
+		"lair": debug_map == "lair",
+		"cars": debug_cars if debug_cars >= 0 else (1 if debug_map == "lair" else 0),
+		"legion": 1 if force_legion != null and bool(force_legion) else 0,
 		"max_hp": 100, "hp": 100, "speed": 1.0, "hunger": "",
 	}
 
@@ -547,7 +710,26 @@ func win_battle(kills: int, headshots: int, ws: WeaponSystem) -> Dictionary:
 	gold += total
 	satiety = mini(satiety + loot, 100)
 	kills_total += kills
-	if not conquered.has(n["id"]):
+	var lair := is_lair(n["id"])
+	var gun := ""
+	var gun_gold := 0
+	if lair:
+		# 巢穴：不算領土。軍團更恨你了；翻他們的軍械庫有機會找到新槍
+		if not lairs_cleared.has(n["id"]):
+			lairs_cleared.append(n["id"])
+		hatred = mini(hatred + HATRED_WIN, HATRED_MAX)
+		var found := randf() < LAIR_GUN_CHANCE
+		if force_lair_gun != null:
+			found = bool(force_lair_gun)
+		if found:
+			var missing := models_missing()
+			if missing.is_empty():
+				gun_gold = LAIR_GUN_GOLD
+				gold += gun_gold
+			else:
+				gun = missing[randi() % missing.size()]
+				grant_model(gun)
+	elif not conquered.has(n["id"]):
 		conquered.append(n["id"])
 	best_conquered = maxi(best_conquered, conquered.size())
 	won = conquered.size() >= NATIONS.size()
@@ -558,6 +740,8 @@ func win_battle(kills: int, headshots: int, ws: WeaponSystem) -> Dictionary:
 		"name": n["name"], "base": base, "kill_bonus": kill_bonus, "head_bonus": head_bonus,
 		"total": total, "loot": loot, "gold": gold, "satiety": satiety, "victory": won,
 		"conquered": conquered.size(),
+		"lair": lair, "gun": gun, "gun_gold": gun_gold, "hatred": hatred, "legion_alive": legion_alive(),
+		"lairs_left": LAIRS.size() - lairs_cleared.size(),
 	}
 
 
@@ -590,6 +774,10 @@ func die() -> Dictionary:
 	lights = {}
 	silencers = {}
 	grenades = {}
+	models = {}
+	models_owned = {}
+	lairs_cleared = []
+	hatred = 0
 	bandages = 0
 	hp = MAX_HP
 	clock = 0
@@ -623,12 +811,53 @@ func buy_ammo(weapon_id: String) -> bool:
 	var d := _weapon(weapon_id)
 	var cap := ammo_cap(d)
 	var have := int(ammo.get(weapon_id, 0))
-	var price: int = SHOP[weapon_id]["mag_price"]
+	var price := mag_price(weapon_id)
 	if have >= cap or gold < price:
 		return false
 	gold -= price
 	ammo[weapon_id] = mini(have + d.mag_size, cap)
 	_after_purchase()
+	return true
+
+
+## 買一把新型號的槍：買了就直接換上。還沒有這個槍種的話，等於連槍種一起買（附贈子彈）。
+func buy_model(model_id: String) -> bool:
+	if not WeaponData.MODELS.has(model_id) or owns_model(model_id):
+		return false
+	var price := int(WeaponData.MODELS[model_id]["price"])
+	if gold < price:
+		return false
+	gold -= price
+	grant_model(model_id, false)
+	_after_purchase()
+	return true
+
+
+## 取得一把新型號（購買，或攻下巢穴的戰利品）並換上
+func grant_model(model_id: String, do_save := true) -> void:
+	if not WeaponData.MODELS.has(model_id):
+		return
+	var cat := str(WeaponData.MODELS[model_id]["cat"])
+	models_owned[model_id] = true
+	models[cat] = model_id
+	if not owns(cat):
+		owned[cat] = true
+		ammo[cat] = int(SHOP[cat]["ammo"])
+	if do_save:
+		save()
+		changed.emit()
+
+
+## 換用某個槍種的另一個型號（model_id 給 "" 就是換回基本款）。子彈、升級與配件都跟著槍種，不用重買。
+func equip_model(cat: String, model_id: String) -> bool:
+	if not owns(cat) or str(models.get(cat, "")) == model_id:
+		return false
+	if model_id != "" and (not owns_model(model_id) or str(WeaponData.MODELS[model_id]["cat"]) != cat):
+		return false
+	models[cat] = model_id
+	Sfx.play("draw", -6.0)
+	save()
+	changed.emit()
 	return true
 
 
@@ -769,6 +998,10 @@ func save() -> void:
 	cfg.set_value("run", "lights", lights)
 	cfg.set_value("run", "silencers", silencers)
 	cfg.set_value("run", "grenades", grenades)
+	cfg.set_value("run", "models", models)
+	cfg.set_value("run", "models_owned", models_owned)
+	cfg.set_value("run", "lairs_cleared", lairs_cleared)
+	cfg.set_value("run", "hatred", hatred)
 	cfg.set_value("run", "food_bought", food_bought)
 	cfg.set_value("run", "kills_total", kills_total)
 	cfg.save(SAVE_PATH)
@@ -810,6 +1043,28 @@ func load_save() -> void:
 		for k in Grenade.ORDER:
 			var room := GRENADE_MAX - grenade_total()
 			grenades[k] = clampi(int(gd.get(k, 0)), 0, room)
+	# 槍枝型號：只留下現在還存在的型號
+	models_owned = {}
+	var mo: Variant = cfg.get_value("run", "models_owned", {})
+	if mo is Dictionary:
+		var mod: Dictionary = mo
+		for k in mod:
+			if WeaponData.MODELS.has(str(k)) and bool(mod[k]):
+				models_owned[str(k)] = true
+	models = {}
+	var me: Variant = cfg.get_value("run", "models", {})
+	if me is Dictionary:
+		var med: Dictionary = me
+		for k in med:
+			if owns_model(str(med[k])) and str(WeaponData.MODELS[str(med[k])]["cat"]) == str(k):
+				models[str(k)] = str(med[k])
+	# 荒野軍團
+	lairs_cleared = []
+	var lc: Array = cfg.get_value("run", "lairs_cleared", [])
+	for id in lc:
+		if is_lair(str(id)) and not lairs_cleared.has(str(id)):
+			lairs_cleared.append(str(id))
+	hatred = clampi(int(cfg.get_value("run", "hatred", 0)), 0, HATRED_MAX)
 	# 舊存檔只有六個邦國：邦國變多之後，要全部攻下才算勝利
 	won = won and conquered.size() >= NATIONS.size()
 	# 舊存檔的手槍是無限子彈，沒有記錄數量：補上開局的份量

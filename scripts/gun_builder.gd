@@ -62,6 +62,13 @@ static func mat(n: String) -> StandardMaterial3D:
 		"cloth":
 			m.albedo_color = Color(0.9, 0.88, 0.8)
 			m.roughness = 0.95
+		"steel":
+			m.albedo_color = Color(0.56, 0.57, 0.6)
+			m.metallic = 0.75
+			m.roughness = 0.32
+		"rust_red":
+			m.albedo_color = Color(0.42, 0.2, 0.13)
+			m.roughness = 0.7
 		"torch_on":
 			m.albedo_color = Color(1.0, 0.97, 0.82)
 			m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
@@ -141,7 +148,8 @@ static func set_torch_lens(lens: MeshInstance3D, on: bool) -> void:
 		lens.material_override = mat("torch_on" if on else "lens")
 
 
-static func build(id: String, viewmodel: bool) -> Node3D:
+## model：同一個槍種的其他型號（WeaponData.MODELS 的 key），外觀會在基本款上做修改
+static func build(id: String, viewmodel: bool, model := "") -> Node3D:
 	_vm = viewmodel
 	var root := Node3D.new()
 	root.name = id
@@ -160,7 +168,60 @@ static func build(id: String, viewmodel: bool) -> Node3D:
 			_bandage(root)
 		_:
 			_shotgun(root)
+	if model != "":
+		_variant(root, model)
 	return root
+
+
+## 把所有用 from 材質的零件換成 to 材質
+static func _swap(node: Node, from: String, to: String) -> void:
+	var mi := node as MeshInstance3D
+	if mi != null and mi.material_override == mat(from):
+		mi.material_override = mat(to)
+	for ch in node.get_children():
+		_swap(ch, from, to)
+
+
+## 型號的外觀：在基本款的模型上換材質、加零件。槍口（Muzzle）與手臂的位置不變，動畫照用。
+static func _variant(g: Node3D, model: String) -> void:
+	var mag: Node3D = g.get_node_or_null("Mag")
+	match model:
+		"pistol_heavy":
+			# 不鏽鋼滑套、加粗的槍管與配重、木質握把片
+			_swap(g, "metal", "steel")
+			_box(g, Vector3(0.026, 0.02, 0.085), Vector3(0, 0.004, -0.115), "steel")
+			_cyl(g, 0.0125, 0.03, Vector3(0, 0.031, -0.142), "steel")
+			_box(g, Vector3(0.032, 0.085, 0.034), Vector3(0, -0.052, 0.037), "wood", Vector3(-14, 0, 0))
+		"rifle_battle":
+			# 木質護木與槍托、短直彈匣、導軌上的瞄具
+			_swap(g, "tan", "wood")
+			if mag != null:
+				mag.scale = Vector3(1.12, 0.72, 1.18)
+			_box(g, Vector3(0.03, 0.034, 0.1), Vector3(0, 0.103, -0.11), "poly")
+			_cyl(g, 0.014, 0.012, Vector3(0, 0.106, -0.165), "lens")
+			_cyl(g, 0.013, 0.07, Vector3(0, 0.046, -0.69), "metal")
+		"rifle_smg":
+			# 全黑、細長的彈匣、垂直前握把、短槍管護套
+			_swap(g, "tan", "poly")
+			if mag != null:
+				mag.scale = Vector3(0.82, 1.3, 0.72)
+			_box(g, Vector3(0.026, 0.09, 0.028), Vector3(0, -0.035, -0.36), "poly")
+			_cyl(g, 0.02, 0.16, Vector3(0, 0.046, -0.53), "poly")
+		"sniper_semi":
+			# 沙色槍身、加長彈匣、槍管上的護木與導氣管
+			_swap(g, "olive", "tan")
+			if mag != null:
+				mag.scale = Vector3(1.0, 1.9, 1.0)
+				mag.position += Vector3(0, -0.03, 0)
+				mag.set_meta("rest", mag.position)
+			_box(g, Vector3(0.05, 0.05, 0.3), Vector3(0, 0.04, -0.36), "poly")
+			_cyl(g, 0.008, 0.3, Vector3(0, 0.074, -0.36), "metal")
+		"shotgun_auto":
+			# 黑色塑料槍托與護木、彈鼓、槍管上的散熱罩
+			_swap(g, "wood", "poly")
+			_cyl(g, 0.05, 0.05, Vector3(0, -0.045, -0.06), "metal", Vector3(0, 0, 90))
+			_cyl(g, 0.018, 0.012, Vector3(0.027, -0.045, -0.06), "rust_red", Vector3(0, 0, 90))
+			_box(g, Vector3(0.04, 0.02, 0.26), Vector3(0, 0.072, -0.36), "poly")
 
 
 # ---------------------------------------------------------------- 零件工具

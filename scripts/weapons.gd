@@ -112,7 +112,7 @@ func _ready() -> void:
 		else:
 			mags.append(0)
 			reserves.append(0)
-		var m := GunBuilder.build(d.id, true)
+		var m := GunBuilder.build(d.id, true, d.model)
 		m.visible = false
 		_vm.add_child(m)
 		_models.append(m)
@@ -607,8 +607,8 @@ func _fire(d: WeaponData) -> void:
 	if d.cycle != "":
 		_cycle_t = 0.0
 		_cycle_snd = false
-	if scoped:
-		# 狙擊槍開槍後暫時退鏡，拉栓完成再自動開鏡
+	if scoped and d.cycle == "bolt":
+		# 栓動式狙擊槍開槍後暫時退鏡，拉栓完成再自動開鏡（半自動的不用）
 		_set_scope(false)
 		_want_rescope = mags[current] > 0
 	fired.emit()
@@ -705,6 +705,12 @@ func _cast(origin: Vector3, dir: Vector3, d: WeaponData, muzzle: Vector3) -> int
 			Fx.blood(end, -dir)
 			if enemy.take_hit(dmg, part, dir, player.global_position):
 				flags |= 4
+		elif collider is Area3D and collider.has_meta("vehicle"):
+			# 裝甲車的輪胎、駕駛或機槍手（車身本身是一般的碰撞體，走下面那一段）
+			var car: ArmoredCar = collider.get_meta("vehicle")
+			var vdist := origin.distance_to(end)
+			var vfall := clampf((vdist - d.falloff_start) / maxf(d.falloff_end - d.falloff_start, 0.01), 0.0, 1.0)
+			flags |= car.hit(str(collider.get_meta("part")), d.damage * lerpf(1.0, d.falloff_min, vfall), end, dir)
 		else:
 			var surf := "sand"
 			if collider.has_meta("surf"):
