@@ -3,8 +3,15 @@ extends Control
 ## 手機觸控介面：左側浮動搖桿移動、右側滑動瞄準，加上射擊／開鏡／換彈／跳／蹲／繃帶／處決與切換武器按鈕。
 ## 搖桿輕推是慢走（沒有腳步聲），推到底才是跑步。
 ## 支援多點觸控；按住射擊鍵的同一根手指也能拖曳瞄準（方便壓槍）。
+##
+## 畫面分成兩區，每根手指按下去的那一刻就決定它的用途，之後滑到哪裡都不會變：
+##   左邊 MOVE_ZONE 這麼寬 = 移動專用區：第一根手指是搖桿，其他落在這裡的手指不做任何事（絕不會轉視角）
+##   其餘的地方 = 視角區：滑動轉視角
+## 按鈕不分區，按到就算按鈕。
 
 const JOY_RADIUS := 85.0
+## 移動專用區佔畫面寬度的比例（從左邊算起）
+const MOVE_ZONE := 0.42
 
 var game: Game
 var player: Player
@@ -18,6 +25,10 @@ var _roles: Dictionary = {}
 var _joy_idx := -1
 var _joy_origin := Vector2.ZERO
 var _joy_vec := Vector2.ZERO
+## 每根手指上一次的位置。視角轉多少由這裡自己算，不用事件附的 relative：
+## Godot 的網頁版（手機上玩的就是它）把上一次的位置記在「這次事件裡第幾個有變化的觸控點」而不是「哪一根手指」，
+## 兩根手指同時滑動時 relative 會拿另一根手指的位置去減，視角就一次跳幾百度。
+var _last: Dictionary = {}
 
 
 func _ready() -> void:
@@ -72,7 +83,7 @@ func _input(event: InputEvent) -> void:
 			_release(t.index)
 	elif event is InputEventScreenDrag:
 		var dg: InputEventScreenDrag = event
-		_drag(dg.index, dg.position, dg.relative)
+		_drag(dg.index, dg.position)
 	elif mouse_debug and event.device != InputEvent.DEVICE_ID_EMULATION:
 		# 只接受真正的滑鼠；觸控模擬出來的滑鼠事件要忽略，否則同一根手指會被算兩次
 		if event is InputEventMouseButton:
@@ -85,7 +96,7 @@ func _input(event: InputEvent) -> void:
 		elif event is InputEventMouseMotion:
 			var mm: InputEventMouseMotion = event
 			if _roles.has(0):
-				_drag(0, mm.position, mm.relative)
+				_drag(0, mm.position)
 
 
 func _hit(b: Dictionary, p: Vector2) -> bool:
@@ -127,32 +138,43 @@ func _usable(id: String) -> bool:
 
 
 func _press(idx: int, p: Vector2) -> void:
+	# 同一個編號又按下一次：上一次的放開事件沒收到（瀏覽器偶爾會漏），先當它放開了
+	if _roles.has(idx):
+		_release(idx)
+	_last[idx] = p
 	for b in _buttons:
 		var id: String = b["id"]
 		if _usable(id) and _hit(b, p):
 			_roles[idx] = id
 			_button_down(id)
 			return
-	if p.x < size.x * 0.42 and _joy_idx == -1:
-		_joy_idx = idx
-		_joy_origin = p
-		_joy_vec = Vector2.ZERO
-		_roles[idx] = "joy"
+	if p.x < size.x * MOVE_ZONE:
+		if _joy_idx == -1:
+			_joy_idx = idx
+			_joy_origin = p
+			_joy_vec = Vector2.ZERO
+			_roles[idx] = "joy"
+		else:
+			# 搖桿已經有手指了：移動區裡多出來的手指（手掌、不小心碰到）不做任何事
+			_roles[idx] = "idle"
 	else:
 		_roles[idx] = "look"
 
 
-func _drag(idx: int, p: Vector2, rel: Vector2) -> void:
+func _drag(idx: int, p: Vector2) -> void:
 	var role: String = _roles.get(idx, "")
+	var moved: Vector2 = p - _last.get(idx, p)
+	_last[idx] = p
 	if role == "joy":
 		_joy_vec = ((p - _joy_origin) / JOY_RADIUS).limit_length(1.0)
 		player.touch_move = _joy_vec
 	elif role == "look" or role == "fire":
 		var s := look_sens * player.sens_scale
-		player.add_look(rel.x * s, rel.y * s * 0.8)
+		player.add_look(moved.x * s, moved.y * s * 0.8)
 
 
 func _release(idx: int) -> void:
+	_last.erase(idx)
 	if not _roles.has(idx):
 		return
 	var role: String = _roles[idx]
@@ -202,6 +224,7 @@ func release_all() -> void:
 		var role: String = _roles[idx]
 		_button_up(role)
 	_roles.clear()
+	_last.clear()
 	_joy_idx = -1
 	_joy_vec = Vector2.ZERO
 	if player != null:

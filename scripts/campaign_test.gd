@@ -5,12 +5,14 @@ extends Node
 ## （白天與夜晚輪流，其中一場有直升機突襲）、測試撤退與戰死歸零，並把各畫面與十張地圖的截圖
 ## 存到指定資料夾，最後還原原本的存檔並結束。
 ## 另有幾個只跑一部分的模式：--ctest-night、--ctest-combat=地圖、--ctest-anim、
-## --ctest-big（兩張大型地圖）、--ctest-nade（投擲物）、--ctest-raid（突襲事件）、
+## --ctest-big（兩張大型地圖）、--ctest-nade（投擲物）、--ctest-raid（突襲事件）、--ctest-touch（手機多指觸控）、
 ## --ctest-limb（部位破壞、死亡動作、屍體、消音管）。
 
 var out_dir := ""
 var _backup := PackedByteArray()
 var _had_save := false
+## 模擬網頁版觸控事件用：引擎記「上一次位置」的那個陣列（見 _web_touch）
+var _web_slots: Array[Vector2] = []
 var _fails := 0
 ## 夜戰的「正面黑暗視野」測試實際跑了幾次（地圖上找不到夠長的空地時會跳過）
 var _night_front_runs := 0
@@ -548,6 +550,146 @@ func _run_raid_only() -> void:
 	var g2 := await _load_debug("desert", "day")
 	_check("no raid when it is switched off", g2.raid_count == 0)
 	g2._leave()
+	print("[ctest] done, failures=", _fails)
+	get_tree().quit(1 if _fails > 0 else 0)
+
+
+## 照 Godot 網頁版的方式送出一次觸控事件（手機上玩的是網頁版）。
+## 瀏覽器一次事件只列出「這次有變化的手指」，引擎把上一次的位置記在「這次事件裡的第幾個」而不是「哪一根手指」，
+## 所以兩根手指同時滑動時，事件裡的 relative 會拿另一根手指的位置去減——這裡原樣重現。
+## kind：0 按下、1 放開、2 滑動；changed：[[手指編號, 畫布座標], ...]
+func _web_touch(g: Game, kind: int, changed: Array) -> void:
+	var ft := g.get_viewport().get_final_transform()
+	for i in changed.size():
+		var id: int = changed[i][0]
+		var canvas_pos: Vector2 = changed[i][1]
+		var pos: Vector2 = ft * canvas_pos
+		while _web_slots.size() <= i:
+			_web_slots.append(Vector2.ZERO)
+		if kind == 2:
+			g._touch_drag(id, pos, pos - _web_slots[i])
+		else:
+			g._touch(id, pos, kind == 0)
+		_web_slots[i] = pos
+
+
+## 只測手機的多指觸控（加上 --ctest-touch）：一手推搖桿、一手滑視角，視角只能跟著右手走
+func _run_touch_only() -> void:
+	await _wait(0.5)
+	var g := await _load_debug("desert", "day", 1)
+	for n in get_tree().get_nodes_in_group("enemies"):
+		n.set_physics_process(false)
+	g.set_touch_mode(true)
+	await _wait(0.3)
+	var pl := g.player
+	var tc := g.touch
+	var sz := tc.size
+	var joy := Vector2(150, sz.y - 150)
+	var look := Vector2(sz.x * 0.62, sz.y * 0.4)
+	var per_px := rad_to_deg(tc.look_sens * pl.sens_scale)
+	print("[ctest] touch canvas ", sz, ", ", snappedf(per_px, 0.001), " deg per pixel")
+
+	# ---- 單指滑視角（對照組）
+	g._look(Vector3(0, 0.1, 14), 0.0, 0.0)
+	_web_slots.clear()
+	_web_touch(g, 0, [[1, look]])
+	await _wait(0.05)
+	for i in 20:
+		_web_touch(g, 2, [[1, look + Vector2((i + 1) * 6.0, 0)]])
+		await _wait(0.02)
+	_web_touch(g, 1, [[1, look + Vector2(120, 0)]])
+	await _wait(0.1)
+	var one := rad_to_deg(pl.yaw)
+	_check("touch: one finger dragging 120 px turns the view %.1f deg (%.1f)" % [-120.0 * per_px, one],
+		absf(one + 120.0 * per_px) < 0.5 and absf(rad_to_deg(pl.pitch)) < 0.5)
+
+	# ---- 左手推搖桿（一直在動）、右手同時滑視角
+	g._look(Vector3(0, 0.1, 14), 0.0, 0.0)
+	_web_slots.clear()
+	var start := pl.global_position
+	_web_touch(g, 0, [[0, joy]])
+	await _wait(0.05)
+	_web_touch(g, 0, [[1, look]])
+	await _wait(0.05)
+	var worst := 0.0
+	var prev_yaw := 0.0
+	var jp := joy
+	var lp := look
+	for i in 40:
+		# 搖桿往前推著、左右晃；視角穩定往右滑，每步 3 像素
+		jp = joy + Vector2(sin(i * 0.5) * 30.0, -70.0)
+		lp = look + Vector2((i + 1) * 3.0, 0)
+		match i % 3:
+			0:
+				_web_touch(g, 2, [[0, jp], [1, lp]])
+			1:
+				_web_touch(g, 2, [[1, lp]])
+			_:
+				_web_touch(g, 2, [[1, lp], [0, jp]])
+		await _wait(0.02)
+		var now := rad_to_deg(pl.yaw)
+		worst = maxf(worst, absf(now - prev_yaw))
+		prev_yaw = now
+	var two := rad_to_deg(pl.yaw)
+	var pitch := rad_to_deg(pl.pitch)
+	print("[ctest] touch two fingers: yaw ", snappedf(two, 0.1), " (want ", snappedf(-120.0 * per_px, 0.1), "), pitch ",
+		snappedf(pitch, 0.1), ", biggest single jump ", snappedf(worst, 0.1), " deg (a 3 px step is ", snappedf(3.0 * per_px, 0.01), ")")
+	_check("touch: moving and looking at once, the view follows only the looking finger (yaw %.1f, want %.1f)" % [
+		two, -120.0 * per_px], absf(two + 120.0 * per_px) < 0.5)
+	_check("touch: ...with no vertical drift (pitch %.1f) and no jumps (worst step %.2f deg)" % [pitch, worst],
+		absf(pitch) < 0.5 and worst < 3.0 * per_px * 2.5)
+	_check("touch: the joystick still reads the left thumb (%.2f, %.2f)" % [pl.touch_move.x, pl.touch_move.y],
+		pl.touch_move.y < -0.7 and pl.touch_move.distance_to(((jp - joy) / TouchControls.JOY_RADIUS).limit_length(1.0)) < 0.05)
+	await _wait(0.4)
+	_check("touch: and the player actually walked (%.1f m)" % pl.global_position.distance_to(start),
+		pl.global_position.distance_to(start) > 0.5)
+
+	# ---- 左邊是移動專用區：搖桿按著的時候，再有手指落在左邊也不會轉視角
+	var yaw0 := pl.yaw
+	var stray := Vector2(sz.x * 0.3, sz.y * 0.35)
+	_web_touch(g, 0, [[2, stray]])
+	await _wait(0.03)
+	for i in 10:
+		_web_touch(g, 2, [[2, stray + Vector2((i + 1) * 12.0, (i + 1) * 5.0)]])
+		await _wait(0.02)
+	_web_touch(g, 1, [[2, stray + Vector2(120, 50)]])
+	await _wait(0.05)
+	_check("touch: a stray touch in the movement zone does not turn the view (%.2f deg)" % rad_to_deg(pl.yaw - yaw0),
+		is_equal_approx(pl.yaw, yaw0))
+	_check("touch: ...and does not disturb the joystick", pl.touch_move.y < -0.7)
+
+	# ---- 放開搖桿就停；視角那根手指繼續有效
+	_web_touch(g, 1, [[0, jp]])
+	await _wait(0.05)
+	_check("touch: letting go of the joystick stops the movement input", pl.touch_move == Vector2.ZERO)
+	yaw0 = pl.yaw
+	_web_touch(g, 2, [[1, lp + Vector2(30, 0)]])
+	await _wait(0.05)
+	_check("touch: the looking finger keeps working after the other one lifts (%.2f deg, want %.2f)" % [
+		rad_to_deg(pl.yaw - yaw0), -30.0 * per_px], absf(rad_to_deg(pl.yaw - yaw0) + 30.0 * per_px) < 0.3)
+	_web_touch(g, 1, [[1, lp + Vector2(30, 0)]])
+
+	# ---- 按住射擊鍵拖曳（壓槍）＋ 搖桿
+	g._look(Vector3(0, 0.1, 14), 0.0, 0.0)
+	_web_slots.clear()
+	var fire := Vector2(sz.x - 165, sz.y - 170)
+	_web_touch(g, 0, [[0, joy]])
+	await _wait(0.03)
+	_web_touch(g, 0, [[1, fire]])
+	await _wait(0.03)
+	for i in 20:
+		_web_touch(g, 2, [[0, joy + Vector2(cos(i * 0.7) * 40.0, -60.0)], [1, fire + Vector2(-(i + 1) * 3.0, 0)]])
+		await _wait(0.02)
+	_web_touch(g, 1, [[1, fire + Vector2(-60, 0)]])
+	_web_touch(g, 1, [[0, joy]])
+	await _wait(0.2)
+	# 開槍有後座力，所以只看水平方向
+	_check("touch: dragging on the fire button while moving aims by that finger only (yaw %.1f, want %.1f)" % [
+		rad_to_deg(pl.yaw), 60.0 * per_px], absf(rad_to_deg(pl.yaw) - 60.0 * per_px) < 0.5)
+	_check("touch: nothing is left held down", tc._roles.is_empty() and not Input.is_action_pressed("fire")
+		and pl.touch_move == Vector2.ZERO)
+	g.set_touch_mode(false)
+	g._leave()
 	print("[ctest] done, failures=", _fails)
 	get_tree().quit(1 if _fails > 0 else 0)
 
@@ -1233,6 +1375,9 @@ func _run() -> void:
 		return
 	if OS.get_cmdline_user_args().has("--ctest-nade"):
 		await _run_nade_only()
+		return
+	if OS.get_cmdline_user_args().has("--ctest-touch"):
+		await _run_touch_only()
 		return
 	if OS.get_cmdline_user_args().has("--ctest-raid"):
 		await _run_raid_only()
