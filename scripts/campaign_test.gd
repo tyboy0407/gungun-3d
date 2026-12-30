@@ -581,6 +581,10 @@ func _run_touch_only() -> void:
 		n.set_physics_process(false)
 	g.set_touch_mode(true)
 	await _wait(0.3)
+	g.hud.show_start()
+	await _wait(0.2)
+	await _snap("t0_briefing")
+	g.hud.hide_menu()
 	var pl := g.player
 	var tc := g.touch
 	var sz := tc.size
@@ -687,6 +691,65 @@ func _run_touch_only() -> void:
 	_check("touch: dragging on the fire button while moving aims by that finger only (yaw %.1f, want %.1f)" % [
 		rad_to_deg(pl.yaw), 60.0 * per_px], absf(rad_to_deg(pl.yaw) - 60.0 * per_px) < 0.5)
 	_check("touch: nothing is left held down", tc._roles.is_empty() and not Input.is_action_pressed("fire")
+		and pl.touch_move == Vector2.ZERO)
+
+	# ---- 搖桿上方的射擊鍵（左手開槍，右手瞄準）
+	g._look(Vector3(0, 0.1, 14), 0.0, 0.0)
+	_web_slots.clear()
+	var ws := pl.weapons
+	ws.switch_to(1)
+	await _wait(1.0)
+	var fire_l := Vector2(TouchControls.JOY_HOME.x, sz.y - TouchControls.JOY_HOME.y - TouchControls.FIRE_L_UP)
+	_check("touch: the left fire button sits clear above the joystick, inside the movement zone",
+		fire_l.y + 52.0 < joy.y - TouchControls.JOY_RADIUS and fire_l.x < sz.x * TouchControls.MOVE_ZONE and fire_l.y - 52.0 > 180.0)
+	await _snap("t1_touch_ui")
+	var shots := ws.shots_total
+	_web_touch(g, 0, [[0, fire_l]])
+	await _wait(0.5)
+	_check("touch: holding the left fire button fires (%d shots), and it is not taken for the joystick" % (ws.shots_total - shots),
+		ws.shots_total - shots >= 2 and tc._joy_idx == -1 and pl.touch_move == Vector2.ZERO)
+	await _snap("t2_left_fire_held")
+	# 右手同時滑視角：只有右手那根手指轉視角
+	_web_touch(g, 0, [[1, look]])
+	await _wait(0.03)
+	for i in 20:
+		_web_touch(g, 2, [[0, fire_l + Vector2(sin(i * 0.8) * 10.0, cos(i * 0.8) * 10.0)], [1, look + Vector2((i + 1) * 3.0, 0)]])
+		await _wait(0.02)
+	_check("touch: left thumb fires while the right one aims (yaw %.1f, want %.1f)" % [rad_to_deg(pl.yaw), -60.0 * per_px],
+		absf(rad_to_deg(pl.yaw) + 60.0 * per_px) < 0.5 and Input.is_action_pressed("fire"))
+	_web_touch(g, 1, [[1, look + Vector2(60, 0)]])
+	# 左手的射擊鍵自己拖曳不會轉視角
+	yaw0 = pl.yaw
+	for i in 8:
+		_web_touch(g, 2, [[0, fire_l + Vector2((i + 1) * 6.0, 0)]])
+		await _wait(0.02)
+	_check("touch: dragging on the left fire button does not turn the view", is_equal_approx(pl.yaw, yaw0))
+	# 兩顆射擊鍵一起按，放開一顆還在開火，兩顆都放開才停
+	_web_touch(g, 0, [[1, fire]])
+	await _wait(0.1)
+	_web_touch(g, 1, [[0, fire_l]])
+	await _wait(0.1)
+	var still := Input.is_action_pressed("fire")
+	_web_touch(g, 1, [[1, fire]])
+	await _wait(0.1)
+	_check("touch: with both fire buttons held, letting one go keeps firing; both released stops",
+		still and not Input.is_action_pressed("fire"))
+	shots = ws.shots_total
+	await _wait(0.4)
+	_check("touch: no more shots after release", ws.shots_total == shots)
+	# 搖桿 + 左手射擊鍵（兩根手指都在左邊）
+	_web_slots.clear()
+	_web_touch(g, 0, [[0, joy]])
+	await _wait(0.03)
+	_web_touch(g, 2, [[0, joy + Vector2(0, -70)]])
+	_web_touch(g, 0, [[1, fire_l]])
+	shots = ws.shots_total
+	await _wait(0.4)
+	_check("touch: joystick and left fire button work together (move %.2f, %d shots)" % [pl.touch_move.y, ws.shots_total - shots],
+		pl.touch_move.y < -0.7 and ws.shots_total > shots)
+	# 暫停之類的情況：全部放開
+	tc.release_all()
+	_check("touch: release_all lets go of everything", tc._roles.is_empty() and not Input.is_action_pressed("fire")
 		and pl.touch_move == Vector2.ZERO)
 	g.set_touch_mode(false)
 	g._leave()

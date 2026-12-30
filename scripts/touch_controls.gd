@@ -8,10 +8,14 @@ extends Control
 ##   左邊 MOVE_ZONE 這麼寬 = 移動專用區：第一根手指是搖桿，其他落在這裡的手指不做任何事（絕不會轉視角）
 ##   其餘的地方 = 視角區：滑動轉視角
 ## 按鈕不分區，按到就算按鈕。
+## 射擊鍵有兩顆：右下角的大顆（按住可以拖曳瞄準、壓槍），和搖桿上方的小顆（左手開槍，右手就能專心瞄準；它不會轉視角）。
 
 const JOY_RADIUS := 85.0
 ## 移動專用區佔畫面寬度的比例（從左邊算起）
 const MOVE_ZONE := 0.42
+## 搖桿沒人碰時畫在哪裡（離左下角的距離），左手的射擊鍵在它正上方
+const JOY_HOME := Vector2(150, 150)
+const FIRE_L_UP := 185.0
 
 var game: Game
 var player: Player
@@ -43,6 +47,7 @@ func _layout() -> void:
 	var h := size.y
 	_buttons = [
 		{"id": "fire", "pos": Vector2(w - 165, h - 170), "r": 70.0, "label": "射擊"},
+		{"id": "fire_l", "pos": Vector2(JOY_HOME.x, h - JOY_HOME.y - FIRE_L_UP), "r": 52.0, "label": "射擊"},
 		{"id": "aim", "pos": Vector2(w - 72, h - 315), "r": 44.0, "label": "開鏡"},
 		{"id": "reload", "pos": Vector2(w - 305, h - 255), "r": 42.0, "label": "換彈"},
 		{"id": "jump", "pos": Vector2(w - 320, h - 100), "r": 46.0, "label": "跳"},
@@ -189,7 +194,9 @@ func _release(idx: int) -> void:
 
 func _button_down(id: String) -> void:
 	match id:
-		"fire", "aim", "reload", "jump":
+		"fire", "fire_l":
+			Input.action_press("fire")
+		"aim", "reload", "jump":
 			Input.action_press(id)
 		"crouch":
 			player.touch_crouch = not player.touch_crouch
@@ -214,17 +221,21 @@ func _button_down(id: String) -> void:
 
 func _button_up(id: String) -> void:
 	match id:
-		"fire", "aim", "reload", "jump":
+		"fire", "fire_l":
+			# 兩顆射擊鍵都放開才停火
+			if not _is_down("fire") and not _is_down("fire_l"):
+				Input.action_release("fire")
+		"aim", "reload", "jump":
 			Input.action_release(id)
 
 
 ## 暫停、死亡或離開觸控模式時，放開所有按住的東西
 func release_all() -> void:
-	for idx in _roles.keys():
-		var role: String = _roles[idx]
-		_button_up(role)
+	var held := _roles.values()
 	_roles.clear()
 	_last.clear()
+	for role in held:
+		_button_up(str(role))
 	_joy_idx = -1
 	_joy_vec = Vector2.ZERO
 	if player != null:
@@ -247,7 +258,7 @@ func _draw() -> void:
 	var h := size.y
 
 	# 搖桿
-	var base := Vector2(150, h - 150)
+	var base := Vector2(JOY_HOME.x, h - JOY_HOME.y)
 	if _joy_idx != -1:
 		base = _joy_origin
 	draw_circle(base, JOY_RADIUS, Color(1, 1, 1, 0.08 if _joy_idx == -1 else 0.14))
@@ -287,7 +298,7 @@ func _draw() -> void:
 		elif id == "sil":
 			on = ws.is_silenced()
 		var fill := Color(1, 1, 1, 0.3) if on else Color(0, 0, 0, 0.28)
-		if id == "fire":
+		if id == "fire" or id == "fire_l":
 			fill = Color(1.0, 0.45, 0.2, 0.5) if on else Color(0.9, 0.3, 0.15, 0.28)
 		elif id == "exec":
 			fill = Color(1.0, 0.72, 0.2, 0.55)
